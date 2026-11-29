@@ -20,6 +20,7 @@ def _make_run_dir(
     *,
     role: str,
     dom_events: list[dict],
+    cdp_rows: list[dict] | None = None,
     drop_rate_pct: float = 4.5,
     thresholds_sha: str = "",
 ) -> Path:
@@ -57,6 +58,10 @@ def _make_run_dir(
         "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in dom_events),
         encoding="utf-8",
     )
+    if cdp_rows is not None:
+        (d / "cdp_diagnostics.jsonl").write_text(
+            "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in cdp_rows), encoding="utf-8"
+        )
     return d
 
 
@@ -100,7 +105,9 @@ def test_aggregate_runs_computes_metrics_and_bootstrap_ci(tmp_path):
 
     rep = aggregate_runs([off_dir, dep_dir, cand_dir], None, None, th_path)
     assert rep["roles_present"] == ["candidate", "deployed", "subtitles_off"]
-    assert rep["comparison"]["dom_shrink_flickers_delta"] == -1
+    # Legacy probe output is retained, but does not establish a visibility delta.
+    assert rep["comparison"]["dom_shrink_flickers_delta"] is None
+    assert rep["comparison"]["dom_streaming_erased_chars_delta"] is None
     assert rep["comparison"]["drop_rate_delta_vs_subtitles_off_pp"] == 0.6
 
 
@@ -136,3 +143,93 @@ def test_v1_v5_trace_session_isolation_duplicate_role_and_missing_fields(tmp_pat
     d2 = _make_run_dir(tmp_path, "cand2", role="candidate", dom_events=[])
     with pytest.raises(ValueError, match="duplicate baseline_role"):
         aggregate_runs([d1, d2], None, None, th_path)
+
+
+def _cue(stage, t, seq, text, *, epoch=1, session_id="stream", kind="final",
+         previous=None, **extra):
+    if previous is not None:
+        extra.update(previous_kind=previous[0], previous_text_zh=previous[1])
+    return dict(stage=stage, t=t, seq=seq, text_zh=text, epoch=epoch,
+                session_id=session_id, kind=kind, **extra)
+
+
+def test_visibility_distinguishes_identical_finals_and_previous_line_expiry(tmp_path):
+    run = _make_run_dir(
+        tmp_path, "candidate", role="candidate",
+        dom_events=[{"text_zh": "好的"}],  # Old probe deduped the two captions.
+        cdp_rows=[
+            _cue("dom_visible", 1, 1, "好的"),
+            _cue("dom_visible", 2, 2, "好的"),
+            _cue("dom_removed", 3, 1, "好的", remove_reason="dwell_expired"),
+        ],
+    )
+    report = summarize_chrome_run_dir(run)
+    dom = report["cdp_diagnostics"]
+    assert report["dom_events"]["final"] == 1
+    assert dom["dom_kind_counts"]["final"] == 2
+    assert dom["dom_removed"] == 1
+    assert dom["dom_remove_reasons"] == {"dwell_expired": 1}
+    assert dom["streaming_shrink_flickers"] == 0
+    assert dom["streaming_erased_chars"] == 0
+
+
+def test_ab_uses_only_same_cue_visible_updates(tmp_path):
+    thresholds = tmp_path / "thresholds.json"
+    thresholds.write_text("{}", encoding="utf-8")
+    shared = [
+        _cue("dom_visible", 10, 1, "长句子", kind="preview"),
+        _cue("dom_visible", 20, 1, "短", epoch=2, kind="preview"),
+        _cue("dom_visible", 30, 1, "字", session_id="other", kind="preview"),
+        _cue("dom_update", 40, 1, "字", session_id="other", previous=("preview", "字")),
+        _cue("dom_removed", 50, 1, "长句子", kind="preview", remove_reason="cleared"),
+        _cue("dom_visible", 60, 1, "新"),
+    ]
+    dep = _make_run_dir(
+        tmp_path, "deployed", role="deployed", dom_events=[],
+        cdp_rows=shared[:1] + [
+            _cue("dom_update", 15, 1, "长", kind="final_token_stream",
+                 previous=("preview", "长句子")),
+        ] + shared[1:4] + [
+            _cue("dom_removed", 50, 1, "长", kind="final_token_stream", remove_reason="cleared"),
+            shared[-1],
+        ],
+    )
+    cand = _make_run_dir(tmp_path, "candidate", role="candidate", dom_events=[], cdp_rows=shared)
+    rep = aggregate_runs([dep, cand], None, None, thresholds)
+    assert rep["comparison"]["dom_flicker_source"] == "cdp_raf_cue_visibility_v1"
+    assert rep["comparison"]["dom_shrink_flickers_delta"] == -1
+    assert rep["comparison"]["dom_streaming_erased_chars_delta"] == -2
+    diag = rep["roles"]["candidate"]["cdp_diagnostics"]
+    assert diag["preview_to_final_median_ms"] == 10
+    assert diag["total_erased_chars"] == 0
+
+
+@pytest.mark.parametrize("bad_rows", [
+    [],
+    [{"stage": "ws_received", "type": "caption_delta", "delta_kind": "preview"}],
+    [_cue("dom_visible", 1, 1, "孤立预览", kind="preview")],
+    [_cue("dom_update", 1, 1, "好")],  # Trace began after the cue became visible.
+    [_cue("dom_visible", 1, 1, "好", session_id="")],
+    [
+        _cue("dom_visible", 1, 1, "长句子", kind="preview"),
+        # The final row tells us an intermediate update was lost.
+        _cue("dom_update", 3, 1, "长句子", previous=("final_token_stream", "长")),
+        _cue("dom_visible", 4, 2, "好"),
+    ],
+    [
+        _cue("dom_visible", 1, 1, "长句子", kind="preview"),
+        _cue("dom_removed", 3, 1, "长", kind="final_token_stream", remove_reason="cleared"),
+        _cue("dom_visible", 4, 2, "好"),
+    ],
+])
+def test_ab_missing_or_unusable_visibility_stays_unknown(tmp_path, bad_rows):
+    thresholds = tmp_path / "thresholds.json"
+    thresholds.write_text("{}", encoding="utf-8")
+    legacy_rows = [{"text_zh": "好"}]
+    dep = _make_run_dir(tmp_path, "deployed", role="deployed", dom_events=legacy_rows,
+                        cdp_rows=[_cue("dom_visible", 1, 1, "好")])
+    cand = _make_run_dir(tmp_path, "candidate", role="candidate", dom_events=legacy_rows,
+                         cdp_rows=bad_rows)
+    rep = aggregate_runs([dep, cand], None, None, thresholds)
+    assert rep["comparison"]["dom_shrink_flickers_delta"] is None
+    assert rep["comparison"]["dom_streaming_erased_chars_delta"] is None

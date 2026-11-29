@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from math import isfinite
 from pathlib import Path
 import random
 from typing import Any
@@ -100,53 +101,93 @@ def _summarize_dom_events(dom_events: list[dict[str, Any]]) -> dict[str, Any]:
 def _summarize_cdp_diagnostics(cdp_rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     if not cdp_rows:
         return None
-    by_seq: dict[Any, tuple[str, str]] = {}
-    preview_t: dict[Any, float] = {}
-    final_t: dict[Any, float] = {}
-    dom_visible = 0
-    dom_update = 0
-    total_erased = 0
-    preview_to_fts_shrinks = 0
-    kind_counts: dict[str, int] = {"preview": 0, "final_token_stream": 0, "final": 0, "unknown": 0}
-    ws_preview = 0
-    ws_fts = 0
+    # One content-script rAF visibility snapshot, not a compositor paint timestamp.
+    visible: dict[tuple[str, int, int], tuple[str, str, float]] = {}
+    preview_t: dict[tuple[str, int, int], float] = {}
+    exposures: list[float] = []
+    dom_visible = dom_update = dom_removed = invalid_dom_events = 0
+    total_erased = preview_to_fts_shrinks = 0
+    streaming_erased = streaming_shrinks = 0
+    streaming_kinds = ("preview", "final_token_stream")
+    kind_counts = {"preview": 0, "final_token_stream": 0, "final": 0, "unknown": 0}
+    remove_reasons: dict[str, int] = {}
+    ws_preview = ws_fts = 0
 
     for ev in cdp_rows:
         stage = ev.get("stage")
         if stage == "ws_received" and ev.get("type") == "caption_delta":
-            dk = str(ev.get("delta_kind") or "")
+            dk = ev.get("delta_kind")
             if dk == "preview":
                 ws_preview += 1
             elif dk == "final_token_stream":
                 ws_fts += 1
+        if stage not in ("dom_visible", "dom_update", "dom_removed"):
             continue
-        if stage not in ("dom_visible", "dom_update"):
+        sid, epoch, seq = ev.get("session_id"), ev.get("epoch"), ev.get("seq")
+        kind, txt, t_ms = ev.get("kind"), ev.get("text_zh"), ev.get("t")
+        if (
+            not isinstance(sid, str) or not sid
+            or type(epoch) is not int or epoch < 0
+            or type(seq) is not int or seq <= 0
+            or kind not in (*streaming_kinds, "final")
+            or not isinstance(txt, str) or not txt
+            or type(t_ms) not in (int, float) or not isfinite(t_ms)
+        ):
+            invalid_dom_events += 1
+            continue
+        key = (sid, epoch, seq)
+        prior = visible.get(key)
+        if (
+            (stage == "dom_visible") != (prior is None)
+            or (prior is not None and t_ms < prior[2])
+        ):
+            invalid_dom_events += 1
+            continue
+        if prior is not None:
+            expected = (kind, txt) if stage == "dom_removed" else (
+                ev.get("previous_kind"), ev.get("previous_text_zh"),
+            )
+            if expected != prior[:2]:
+                invalid_dom_events += 1
+                continue
+        if stage == "dom_removed":
+            dom_removed += 1
+            reason = ev.get("remove_reason")
+            reason = reason if isinstance(reason, str) and reason else "unknown"
+            remove_reasons[reason] = remove_reasons.get(reason, 0) + 1
+            visible.pop(key)
+            preview_t.pop(key, None)
             continue
         if stage == "dom_visible":
             dom_visible += 1
         else:
             dom_update += 1
-        seq = ev.get("seq")
-        kind = str(ev.get("kind") or "unknown")
-        kind_counts[kind] = kind_counts.get(kind, 0) + 1
-        txt = str(ev.get("text_zh") or "")
-        t_ms = float(ev.get("t", 0.0))
-        if kind == "preview" and seq not in preview_t:
-            preview_t[seq] = t_ms
-        if kind == "final" and seq not in final_t:
-            final_t[seq] = t_ms
-        if seq in by_seq:
-            pk, pt = by_seq[seq]
+        kind_counts[kind] += 1
+        if prior is not None:
+            pk, pt, _ = prior
             er = erased_chars(pt, txt)
             total_erased += er
-            if pk == "preview" and kind == "final_token_stream" and len(txt) < len(pt) and er > 0:
+            shrank = len(txt) < len(pt) and er > 0
+            if pk in streaming_kinds and kind in streaming_kinds:
+                streaming_erased += er
+                streaming_shrinks += int(shrank)
+            if pk == "preview" and kind == "final_token_stream" and shrank:
                 preview_to_fts_shrinks += 1
-        by_seq[seq] = (kind, txt)
+        if kind == "preview":
+            preview_t.setdefault(key, t_ms)
+        elif kind == "final" and key in preview_t:
+            exposures.append(round(t_ms - preview_t.pop(key), 1))
+        visible[key] = (kind, txt, t_ms)
 
-    exposures = [round(final_t[s] - preview_t[s], 1) for s in sorted(preview_t) if s in final_t]
+    usable = invalid_dom_events == 0 and kind_counts["final"] > 0
     return {
         "dom_visible": dom_visible,
         "dom_update": dom_update,
+        "dom_removed": dom_removed,
+        "dom_remove_reasons": remove_reasons,
+        "invalid_dom_events": invalid_dom_events,
+        "streaming_shrink_flickers": streaming_shrinks if usable else None,
+        "streaming_erased_chars": streaming_erased if usable else None,
         "dom_kind_counts": kind_counts,
         "ws_delta_preview": ws_preview,
         "ws_delta_final_token_stream": ws_fts,
@@ -319,12 +360,17 @@ def aggregate_runs(
 
     comparison: dict[str, Any] = {}
     if cand and dep:
-        c_dom = cand["dom_events"]
-        d_dom = dep["dom_events"]
-        comparison["dom_shrink_flickers_delta"] = c_dom["shrink_flickers"] - d_dom["shrink_flickers"]
-        comparison["dom_streaming_erased_chars_delta"] = (
-            c_dom["streaming_erased_chars"] - d_dom["streaming_erased_chars"]
-        )
+        # Keep the mutation probe for legacy inspection, never use it as a fallback
+        # for either arm of an rAF visibility comparison.
+        comparison["dom_flicker_source"] = "cdp_raf_cue_visibility_v1"
+        c_dom = cand["cdp_diagnostics"] or {}
+        d_dom = dep["cdp_diagnostics"] or {}
+        for metric, output in (
+            ("streaming_shrink_flickers", "dom_shrink_flickers_delta"),
+            ("streaming_erased_chars", "dom_streaming_erased_chars_delta"),
+        ):
+            c_value, d_value = c_dom.get(metric), d_dom.get(metric)
+            comparison[output] = c_value - d_value if c_value is not None and d_value is not None else None
         c_mt = cand.get("model_trace") or {}
         d_mt = dep.get("model_trace") or {}
         if c_mt.get("seg_end_to_ws_p95_ms") is not None and d_mt.get("seg_end_to_ws_p95_ms") is not None:
