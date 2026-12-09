@@ -1,9 +1,8 @@
 # Stage 8 审计后优化方案与质量防线（Batch 4 规划）
 
-- **制定日期**：2026-11-27
-- **基线提交**：`a7b0396`（`main`）
-- **输入真源**：`docs/live_video_translate_stage8_audit_20261127.md` 及对应源码核实结果
-- **总体结论**：保留当前轻量主力模型组合（`ReazonSpeech NeMo-v2 619M ANE hybrid` + `Qwen3-4B-Instruct-2507-4bit`），撤回“已触及硬件/准确率天花板”与“严格稳定性认证已完成”的表述。按工程 ROI 分三个阶段推进：**Batch 4A（正确性收口 + 评测止血）→ Batch 4B（现有 NeMo 潜能摸底）→ Phase 3（条件触发的新流式候选 / 完整验收）**。
+制定于 2026-11-27，更新于 2026-12-01。11 月审计基于 `a7b0396`；12 月首轮以 `bc6fbe7` 及本机实际工作区为测试对象，各臂另记源码、构建和模型指纹。
+
+当前默认组合为 ReazonSpeech NeMo-v2 619M ANE hybrid 和 MLX Qwen3-4B-Instruct-2507-4bit（4 轮上下文）。**第一轮顺序为 120 秒真实 Chrome 验收、DeNA 日语流式 ASR 对照、Hy-MT3-1.8B 正式译文对照**。重算 11 月 120 秒原始记录，G0 通过，G1、G2、G3、G4 缺证。后续两个组件实验分别固定另一端；模型晋级另需未见剧集和人工盲评。下文第一节保留原审计的历史判断。
 
 ---
 
@@ -87,37 +86,22 @@
 
 ---
 
-### Phase 2 / Batch 4B（P1，最高 ROI 准确率摸底，零模型下载）：现有 NeMo ANE 潜能深挖
+### 现有 NeMo 解码诊断（Batch 4B）
 
-在修复完 R1–R5 并稳住基线后，先不急于下载或接入新大模型，而是排查当前 `0.2907` Oracle CER 究竟有多少来自工程实现与解码搜索：
+11 月 27 日的本地诊断覆盖两组有重叠的 Oracle 切片。Dev60 上 CPU 和 ANE 的 current beam 逐句对齐后均为 284/850 个编辑，56/60 个归一化输出相同。merge-first hybrid 在 Dev60 增加 11 个编辑，在前 600 秒的 168 条中减少 5 个。当前 beam 用真值从 top-4 中选最佳，20 条难例只有 6 条部分改善、0 条完全恢复。继续使用现役 hybrid。若需归因，优先对照不一致的 4 条和正确对照的输入特征、相同 encoder 输出及 decoder 时间戳。已有输出级诊断足以同时启动独立 ASR 首筛。[本地 4B 原始汇总](../p0/evidence/stage8-batch4b-20261127/b4b_asr_diag_summary.json)
 
-1. **6.1 自研 ANE 实现与参考后端的逐级等价性校验（Parity Check）**：
-   - 从 EP01 选取 30 条样本（20 条典型错误难例 + 10 条稳定正确对照），不更换模型权重，逐级比对：
-     1. 输入 PCM 声道/幅度/采样数一致性；
-     2. `nemo_ane.mm` 前端 log-mel、CMVN/归一化、padding 与有效帧数 vs 参考后端；
-     3. Core ML ANE encoder 输出张量与参考 encoder 的数值误差；
-     4. 将完全相同的 encoder 输出送入参考 decoder 与当前 C++ decoder，比对 greedy/beam token、对数得分与时间戳。
-   - **决策产出**：明确拆解出多少错误是“声学前端/Core ML bucket/C++ 解码损失”，多少才是“619M 权重本身确实听不出”。
+### 2026-12 第一轮实测
 
-2. **6.2 RNN-T `merge-first beam` 单变量对照实验**：
-   - 针对 `engine/native/nemo_ane.mm`（L710–L724），在保持同一 encoder 输出的前提下，对比：
-     - 对照组：当前先排序截断 `beam`、后 `logaddexp` 合并同前缀；
-     - 实验组：先合并同一声学时间步、相同 `labels` 前缀的等价路径（固定代表路径的 `frames/timestamps` 选择规则与平分 tie-break，保留 blank 概率、长度归一化及独立 `finished` 逻辑），再裁剪到 `beam`。
-   - **报告指标**：整集 CER、S/D/I 分解、专名/数词表现、边界去重情况、decoder P95 耗时，并单独列出 hybrid 实际触发 beam 的片段子集效果。无清晰质量收益则回退，不强行合入。
+| 顺序 | 输入、实验臂与控制变量 | 记录与判定 |
+| --- | --- | --- |
+| 1. 短程 Chrome 验收 | M1 Pro 32 GiB，EP01 同一段有对白的 0–120 秒，1×。关字幕对照、归档 Stage 7 代码与现役工作区分别记录实际扩展、native、模型、播放区间和时钟。让尾部 PCM 经实际 WebSocket 排空。 | 从 PCM、VAD、ASR、MT 跟到 Chrome 的可见定稿及 discard 触发的撤回。记录真实帧数、掉帧、队列与资源观测、按 session/epoch/seq 的终态和相同媒体时间轴。固定输入分母，逐项报告可见定稿、覆盖、时延和缺测。SRT 时间匹配用作诊断；首次正确且可理解的中文需要语义审阅。短程结果与 G5 分开。 |
+| 2. ASR 组件对照 | 冻结 EP01 Dev60，逐臂使用相同目标 PCM 和参考。对照现役 NeMo ANE hybrid，候选为 DeNA Nemotron 3.5 0.6B ja-dialogue，首选 sherpa-onnx CPU、560 ms INT8。额外以连续 PCM、正常 EOF 检查 partial、final 和尾词。 | 分开报告拼接及逐句编辑汇总 CER、S/D/I、better/worse/tie、空输出、计算时延和流式可见时延。日文汉字写法和数字可作读音辅助比较，主表沿用同一归一化。CER 改善至少 2 个百分点，或预先登记的目标错误相对减少至少 20%，并核查 BGM 插入、关键漏词和保护样本。 |
+| 3. MT 组件对照 | 固定 26 个既有开发样例（18 条难例、8 条保护样例），分别输入参考日文和同一份历史 ASR 文本。比较现役 Qwen3-4B-4bit 与 Hy-MT3-1.8B MLX 8-bit。使用各自原生模板、EOS、相同可用历史信息。 | 锁定模型及 tokenizer revision、解码配置和实际历史，按原分母记录 raw、valid-only、delivered chrF2、有效数、完成 P50/P95 和内存。空输入、截断、假名泄漏均保留；保护组逐句核查否定、数字、授受和主客体。600 ms 为组件 P95 参考目标。 |
+| 4. 后续晋级 | 仅筛选达标的单个候选进入真实播放；复用第一步同一对照条件，再做配对短测、至少 15 分钟且 10 个场景的未见剧集、45 分钟全片及 10 分钟交互。 | 固定分母 final visible ≥98%、first useful ≥95%、默认质量档 final DOM P95 ≤1.2 秒，按原阈值同时检查相对退化、严重错误和保护信息。人工审阅及未见集缺失时保留相应缺口。 |
 
-3. **6.3 N-best 可恢复空间诊断**：
-   - 从当前 beam 搜索导出 top-4 候选序列与分数，统计 20 条错例的正确假名/词条是否已在 N-best 候选中出现。
-   - 若“在 N-best 内”占比高，后续可评估轻量级片源专名 trie / shallow fusion 或上下文重排（须附带近音干扰对照，防止过拟合乱改正常发音）；若“不在 N-best 内”，说明单靠后验重排无效，直接触发 Phase 3 新架构候选筛选。
+第一轮检验两项替换，另以同一 sherpa-onnx、同一 560 ms 块长的 NVIDIA 原版作 ASR 技术对照。模型启动前 macOS 压力须为正常，运行中持续黄／红 10 秒或 swap 增长超过 256 MiB 即停止该臂。DeNA 公布的应答词改进是合成音频的读音 CER，560 ms 是 ASR 块长。腾讯发布的文娱成绩是跨语向汇总。两者均须在本片配对验证。预览反复改写若仍占主要误差，可回放现有 ASR partial 比较 Hy-MT3-StreamRevise。短句漏识别或噪声插入若仍突出，再用 DeNA Haas／Parakeet 对话版跑同一 VAD 切片。Gemma 4 音频直译留作独立路线。[DeNA 评测](https://huggingface.co/dena-ai/nemotron-3.5-asr-streaming-0.6b-ja-dialogue) · [560 ms ONNX 制品](https://huggingface.co/youshinh/nemotron-3.5-asr-streaming-0.6b-ja-dialogue-onnx/tree/ab717b5edef13c189730bca29e7c135fa64d3672) · [腾讯 Hy-MT3](https://github.com/Tencent-Hunyuan/Hy-MT3) · [MLX 8-bit](https://huggingface.co/Xylolabs/Hy-MT3-1.8B-MLX-8bit) · [原始验收阈值](live_video_translate_stage8_plan_20261126/templates/thresholds.proposed.json)
 
----
-
-### Phase 3（P2/P3，由前两步实测证据触发，不提前投入）
-
-| 优先级 | 任务项 | 触发条件 | 核心动作与边界 |
-| --- | --- | --- | --- |
-| **P2-A** | **新流式架构候选首筛：`NVIDIA Nemotron 3.5 ASR Streaming 0.6B`**（6.5） | Batch 4B 确认当前 619M 权重听觉能力已触及真实边界，且 N-best 中可恢复率低 | 1. 严格区分官方 `NVIDIA/NeMo-Speech.cpp` 与本仓 `nyosegawa/speech.cpp`，不直接在 M1 生产链混装；<br>2. 先做最小 30–60 句 `ja-JP` 离线精度与本地 runtime 可行性摸底（不启用双 ASR 仲裁，不轻信外站跨硬件速度）；<br>3. 若需替代对比，同步补充独立日语模型 `kotoba-whisper-v2.0-mlx` 小样本对照。 |
-| **P2-B** | **完整 V2（units→DOM 对齐）与 B3.3 严格发布验收** | Batch 4B 或 P2-A 产生了拟晋级主链路的新解码策略或新模型 | 1. 补齐 `run_chrome.mjs` 的 `lifecycle` / `swap_growth_mib` 采集，并接通 `aggregate.py` 的固定语义单元 DOM `availability` / `dom_latency`（丢失/超时计 `+inf` 保留分母）；<br>2. 执行 ABBA 多轮短测 + 15+ 分钟未见剧集 holdout + 45 分钟完整剧集 + 尾部静音长跑 + 盲评。 |
-| **P3** | **延后候选项**（6.4 / 6.6 / 6.7） | 仅当出现对应热点或长期误差证据时立项 | 1. `extension/src/resample.ts` 相位查找表 + 环形缓冲（仅当 AudioWorklet profiling 证实成为 CPU/掉帧瓶颈时）；<br>2. Xcode / Instruments Core ML ANE 算子真实落点剖面（仅当 ASR 成为端到端关键路径瓶颈时）；<br>3. 固定 4B MT 的轻量可解释术语/prompt 消融或跨节目持续错词任务适配（训练集严格隔离验证/留出集）。 |
+本机原始记录保存在 `p0/evidence/stage8-round1-20261201/`。权重进入本地缓存，逐句文本、视频和浏览器凭据不进入汇总报告。三项实测在同一机器上串行计时。[第一轮准备状态与执行入口](experiments/stage8-2026-12-01/README.md)
 
 ---
 

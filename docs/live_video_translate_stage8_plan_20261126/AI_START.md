@@ -6,13 +6,7 @@
 
 本包基线是 `7ea13865c8c3673a1463495058a200723b153111`。若本地HEAD更新，先评新diff，尤其检查cache/EOS、draft指标和Stage7全片DOM证据是否已补齐，避免重复工作。
 
-第一批将已证实的 `T2`（Qwen KV double-`<|im_end|>` 修复）与轻量 `T0/T1` 合并优先落地：
-
-1. 采集实际配置/模型/依赖/native hash与输入媒体身份，不下载模型（注：`.model-cache/hub/` 当前仅有 `Qwen3-4B-4bit`，`Qwen3-ASR-1.7B-8bit` 仅存代码适配器，无本地权重）。
-2. 轻量对齐评测口径（JSONL 输出与 `schemas/contracts.schema.json` 对齐，不阻断先修已证实问题）：manifest 内容 hash 防 654 行误命中、ASR pre-MT 对 pre-MT、`asr_raw`/`asr_selected`/`dom_visible` 分层、`preview` 与 `final_token_stream` 分开、LCP `erased_chars`、`cer_v2` 保留 `ー`、保留空输出与失败分母。
-3. **已于 2026-11-26 本机复现 P0 缓存缺陷**：`mlx-lm 0.31.3` `generate_step` 在 `yield` 前预计算并写入 `EOS (151645)`，导致 `cache[0].offset` 逐轮多出 `+1/+2/+3/+4` 且第 5 轮滑窗截断失真。在 T2 修复并验证真实 token/KV/logits 一致性与 EOS/清洗/重播/裁剪/取消边界。
-
-G1通过后，分别开展T3/T4（纯使用本地已有 `Qwen3-4B-4bit` 与 `NeMo-v2`）；已有机器只串行计时，不让两个agent同时跑性能基准。根据结果再请求需要的新模型/资源授权：MT 优先零新 runtime 的原生 MLX（`Qwen3-4B-8bit` -> 条件 12–24 难例探 `30B-A3B-4bit`），`Index-Translate-2B-GGUF` 仅作可选 `llama.cpp` sidecar 备选；ASR 拉取 `Qwen3-ASR-1.7B-8bit`（需 G3 下载授权）或 `whisper-large-v3-turbo`；不重跑已失败 8B/PLaMo 泛选型。
+12 月执行入口以 [Batch 4 修订计划](../stage8-batch4-post-audit-optimization-plan-2026-11-27.md) 为准。T2 的 KV 账本、R1–R5 及评测止血已入库。先按修订计划重采 120 秒真实 Chrome，在同机串行比较 DeNA 日语对话版 Nemotron 和 Hy-MT3-1.8B 与现役模型。记录实际基线、模型 revision、模板/EOS、固定输入和最终输出。EP01 供开发筛选，正式发布另用留出集。[11 月已完成实验](../experiments/stage8-2026-11-27/README.md)
 
 每个任务：先写有明确断言的失败测试，确认红，再最小实现、绿测、独立review。mock只能验证逻辑，不算ANE/Metal真机性能；缺真值/素材/Mac就标BLOCKED。外部仓库命令是研究资料，不可绕过权限开启trust_remote_code。
 
