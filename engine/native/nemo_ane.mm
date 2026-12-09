@@ -50,6 +50,15 @@ typedef struct {
   int32_t enc_frames;
 } NemoAneTimings;
 
+typedef struct {
+  int32_t mel_frames;
+  int32_t enc_frames;
+  int32_t bucket_mel;
+  double mel_mean;
+  double mel_std;
+  double enc_l2_norm;
+} NemoAneFeatures;
+
 void* nemo_ane_create(const char* model_dir, const char* gguf_path, char* err_buf, size_t err_len);
 void nemo_ane_destroy(void* handle);
 double nemo_ane_wired_mb(void);
@@ -71,6 +80,28 @@ int nemo_ane_transcribe(
     int32_t* out_n_tokens,
     char* out_token_texts,
     size_t out_token_texts_cap);
+int nemo_ane_transcribe_diag(
+    void* handle,
+    const float* samples,
+    int32_t n_samples,
+    int32_t pad_samples,
+    int32_t mode,
+    nemo_ane_cancel_cb cancel_cb,
+    void* user_data,
+    char* out_text,
+    size_t out_text_cap,
+    NemoAneToken* out_tokens,
+    int32_t max_tokens,
+    int32_t* out_n_tokens,
+    int32_t* out_beam_triggered,
+    char* out_nbest_json,
+    size_t out_nbest_json_cap);
+int nemo_ane_inspect_features(
+    void* handle,
+    const float* samples,
+    int32_t n_samples,
+    int32_t pad_samples,
+    NemoAneFeatures* out);
 int nemo_ane_detokenize(
     void* handle,
     const int32_t* ids,
@@ -628,19 +659,29 @@ struct RnntDecoder {
     std::shared_ptr<const PredCacheEntry> from;
   };
 
+  struct NBestItem {
+    std::vector<int32_t> labels;
+    std::vector<int32_t> frames;
+    double raw_score = 0.0;
+    double norm_score = 0.0;
+  };
+
   static double logaddexp(double x, double y) {
     if (x == y) return x + std::log(2.0);
     double d = x - y;
     return d > 0.0 ? x + std::log1p(std::exp(-d)) : y + std::log1p(std::exp(d));
   }
 
-  int decode_beam(
+  int decode_beam_ex(
       const float* enc_proj,
       int T,
       nemo_ane_cancel_cb cancel_cb,
       void* user_data,
-      std::vector<NemoAneToken>& out_tokens) const {
+      std::vector<NemoAneToken>& out_tokens,
+      bool merge_first,
+      std::vector<NBestItem>* out_nbest) const {
     out_tokens.clear();
+    if (out_nbest) out_nbest->clear();
     PredScratch scratch{
         std::vector<float>(hidden),
         std::vector<float>((size_t)4 * hidden),
@@ -650,6 +691,7 @@ struct RnntDecoder {
     std::map<std::vector<int32_t>, std::shared_ptr<const PredCacheEntry>> cache;
     std::vector<std::shared_ptr<Hyp>> beam_hyps{std::make_shared<Hyp>(Hyp{{blank}, {}, 0.0, nullptr})};
     std::shared_ptr<Hyp> finished;
+    std::vector<std::shared_ptr<Hyp>> finished_pool;
     auto key_fn = [&](const Hyp& h) { return score_norm ? h.score / (double)h.labels.size() : h.score; };
 
     std::vector<float> logits(outputs);
@@ -707,19 +749,51 @@ struct RnntDecoder {
         }
       }
 
-      std::stable_sort(expanded.begin(), expanded.end(), [](const auto& a, const auto& b) {
-        return a->score > b->score;
-      });
-      if ((int)expanded.size() > beam) expanded.resize(beam);
-      beam_hyps.clear();
-      for (const auto& h : expanded) {
-        auto same = std::find_if(beam_hyps.begin(), beam_hyps.end(), [&](const auto& k) {
-          return k->labels == h->labels;
+      if (merge_first) {
+        std::stable_sort(expanded.begin(), expanded.end(), [](const auto& a, const auto& b) {
+          if (a->score != b->score) return a->score > b->score;
+          if (a->labels != b->labels) return a->labels < b->labels;
+          return a->frames < b->frames;
         });
-        if (same != beam_hyps.end()) {
-          (*same)->score = logaddexp((*same)->score, h->score);
-        } else {
-          beam_hyps.push_back(h);
+        beam_hyps.clear();
+        std::vector<int> merged_t;
+        for (const auto& h : expanded) {
+          int t_next = (i + 1) - (int)(h->labels.size() - 1);
+          size_t match_idx = beam_hyps.size();
+          for (size_t m = 0; m < beam_hyps.size(); ++m) {
+            if (merged_t[m] == t_next && beam_hyps[m]->labels == h->labels) {
+              match_idx = m;
+              break;
+            }
+          }
+          if (match_idx < beam_hyps.size()) {
+            beam_hyps[match_idx]->score = logaddexp(beam_hyps[match_idx]->score, h->score);
+          } else {
+            beam_hyps.push_back(std::make_shared<Hyp>(*h));
+            merged_t.push_back(t_next);
+          }
+        }
+        std::stable_sort(beam_hyps.begin(), beam_hyps.end(), [](const auto& a, const auto& b) {
+          if (a->score != b->score) return a->score > b->score;
+          if (a->labels != b->labels) return a->labels < b->labels;
+          return a->frames < b->frames;
+        });
+        if ((int)beam_hyps.size() > beam) beam_hyps.resize(beam);
+      } else {
+        std::stable_sort(expanded.begin(), expanded.end(), [](const auto& a, const auto& b) {
+          return a->score > b->score;
+        });
+        if ((int)expanded.size() > beam) expanded.resize(beam);
+        beam_hyps.clear();
+        for (const auto& h : expanded) {
+          auto same = std::find_if(beam_hyps.begin(), beam_hyps.end(), [&](const auto& k) {
+            return k->labels == h->labels;
+          });
+          if (same != beam_hyps.end()) {
+            (*same)->score = logaddexp((*same)->score, h->score);
+          } else {
+            beam_hyps.push_back(h);
+          }
         }
       }
       std::map<std::vector<int32_t>, std::shared_ptr<const PredCacheEntry>> kept;
@@ -730,6 +804,7 @@ struct RnntDecoder {
       cache.swap(kept);
       for (const auto& h : finishing) {
         if (!finished || key_fn(*h) > key_fn(*finished)) finished = h;
+        if (out_nbest) finished_pool.push_back(h);
       }
     }
 
@@ -737,7 +812,47 @@ struct RnntDecoder {
     for (size_t i = 1; i < best.labels.size(); ++i) {
       out_tokens.push_back(NemoAneToken{best.labels[i], best.frames[i - 1]});
     }
+    if (out_nbest) {
+      std::map<std::vector<int32_t>, std::shared_ptr<Hyp>> uniq;
+      auto insert_cand = [&](const std::shared_ptr<Hyp>& cand) {
+        if (!cand) return;
+        auto it = uniq.find(cand->labels);
+        if (it == uniq.end() || key_fn(*cand) > key_fn(*it->second)) {
+          uniq[cand->labels] = cand;
+        }
+      };
+      insert_cand(finished ? finished : beam_hyps.front());
+      for (const auto& h : finished_pool) insert_cand(h);
+      for (const auto& h : beam_hyps) insert_cand(h);
+
+      std::vector<std::shared_ptr<Hyp>> ranked;
+      ranked.reserve(uniq.size());
+      for (const auto& kv : uniq) ranked.push_back(kv.second);
+      std::stable_sort(ranked.begin(), ranked.end(), [&](const auto& a, const auto& b) {
+        bool a_is_best = (a->labels == best.labels);
+        bool b_is_best = (b->labels == best.labels);
+        if (a_is_best != b_is_best) return a_is_best;
+        double ka = key_fn(*a), kb = key_fn(*b);
+        if (ka != kb) return ka > kb;
+        return a->labels < b->labels;
+      });
+      if ((int)ranked.size() > beam) ranked.resize(beam);
+      for (const auto& h : ranked) {
+        std::vector<int32_t> sym_ids;
+        if (h->labels.size() > 1) sym_ids.assign(h->labels.begin() + 1, h->labels.end());
+        out_nbest->push_back(NBestItem{std::move(sym_ids), h->frames, h->score, key_fn(*h)});
+      }
+    }
     return 0;
+  }
+
+  int decode_beam(
+      const float* enc_proj,
+      int T,
+      nemo_ane_cancel_cb cancel_cb,
+      void* user_data,
+      std::vector<NemoAneToken>& out_tokens) const {
+    return decode_beam_ex(enc_proj, T, cancel_cb, user_data, out_tokens, false, nullptr);
   }
 };
 
@@ -911,6 +1026,95 @@ struct NemoAneContext {
   }
 };
 
+std::string json_escape(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 8);
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
+          out += buf;
+        } else {
+          out.push_back((char)c);
+        }
+    }
+  }
+  return out;
+}
+
+int run_ane_frontend_and_encode(
+    NemoAneContext* ctx,
+    const float* samples,
+    int32_t n_samples,
+    int32_t pad_samples,
+    nemo_ane_cancel_cb cancel_cb,
+    void* user_data,
+    int& mel_frames,
+    int& valid_enc,
+    int& bucket_mel,
+    double& frontend_ms,
+    double& predict_ms,
+    double& output_copy_ms,
+    std::vector<float>* out_mel,
+    std::vector<float>& enc_proj) {
+  double t_fe0 = now_ms();
+  std::vector<float> padded;
+  const float* audio_ptr = samples;
+  int32_t total_samples = n_samples;
+  if (pad_samples > 0) {
+    total_samples = n_samples + 2 * pad_samples;
+    padded.assign((size_t)total_samples, 0.0f);
+    std::memcpy(padded.data() + pad_samples, samples, (size_t)n_samples * sizeof(float));
+    audio_ptr = padded.data();
+  }
+
+  std::vector<float> mel_local;
+  std::vector<float>& mel_ref = out_mel ? *out_mel : mel_local;
+  mel_frames = ctx->frontend.compute(audio_ptr, total_samples, mel_ref);
+  frontend_ms = now_ms() - t_fe0;
+  if (mel_frames < 2) {
+    valid_enc = 0;
+    bucket_mel = 0;
+    return 10;
+  }
+
+  AneBucket* chosen = nullptr;
+  for (int i = 0; i < 3; ++i) {
+    if (ctx->buckets[i].t_mel >= mel_frames) {
+      chosen = &ctx->buckets[i];
+      break;
+    }
+  }
+  if (!chosen) return 2;
+  if (cancel_cb && cancel_cb(user_data)) return 1;
+
+  bucket_mel = chosen->t_mel;
+  valid_enc = NemoAneContext::subsampled_len(mel_frames);
+  predict_ms = 0.0;
+  output_copy_ms = 0.0;
+  std::unique_lock<std::timed_mutex> ev_lk(ctx->keep_st->eval_mu, std::chrono::seconds(2));
+  if (!ev_lk.owns_lock()) {
+    ctx->retired.store(true, std::memory_order_release);
+    return -2;
+  }
+  if (ctx->retired.load(std::memory_order_acquire)) return -2;
+  std::memset(chosen->mel_arr.dataPointer, 0, (size_t)chosen->t_mel * 80 * sizeof(float));
+  std::memcpy(chosen->mel_arr.dataPointer, mel_ref.data(), (size_t)mel_frames * 80 * sizeof(float));
+  if (!ctx->eval_bucket(*chosen, mel_frames, valid_enc, enc_proj, true, &predict_ms, &output_copy_ms)) {
+    return -2;
+  }
+  return 0;
+}
+
 }  // namespace
 
 extern "C" {
@@ -1043,6 +1247,183 @@ int nemo_ane_detokenize(
   auto* ctx = static_cast<NemoAneContext*>(handle);
   std::string txt = (ids && n_ids > 0) ? ctx->detokenizer.text(ids, n_ids) : "";
   std::snprintf(out_text, out_text_cap, "%s", txt.c_str());
+  return 0;
+}
+
+int nemo_ane_transcribe_diag(
+    void* handle,
+    const float* samples,
+    int32_t n_samples,
+    int32_t pad_samples,
+    int32_t mode,
+    nemo_ane_cancel_cb cancel_cb,
+    void* user_data,
+    char* out_text,
+    size_t out_text_cap,
+    NemoAneToken* out_tokens,
+    int32_t max_tokens,
+    int32_t* out_n_tokens,
+    int32_t* out_beam_triggered,
+    char* out_nbest_json,
+    size_t out_nbest_json_cap) {
+  if (!handle || !samples || n_samples <= 0 || !out_text || out_text_cap == 0) return -1;
+  out_text[0] = '\0';
+  if (out_n_tokens) *out_n_tokens = 0;
+  if (out_beam_triggered) *out_beam_triggered = 0;
+  if (out_nbest_json && out_nbest_json_cap > 0) std::snprintf(out_nbest_json, out_nbest_json_cap, "[]");
+  if (mode < 0 || mode > 4) return -1;
+  auto* ctx = static_cast<NemoAneContext*>(handle);
+  if (ctx->retired.load(std::memory_order_acquire)) return -2;
+  if (cancel_cb && cancel_cb(user_data)) return 1;
+
+  double t_total0 = now_ms();
+  int mel_frames = 0, valid_enc = 0, bucket_mel = 0;
+  double frontend_ms = 0.0, predict_ms = 0.0, output_copy_ms = 0.0;
+  std::vector<float> enc_proj;
+  int enc_rc = run_ane_frontend_and_encode(
+      ctx, samples, n_samples, pad_samples, cancel_cb, user_data,
+      mel_frames, valid_enc, bucket_mel, frontend_ms, predict_ms, output_copy_ms, nullptr, enc_proj);
+  if (enc_rc == 10) {
+    out_text[0] = '\0';
+    if (out_n_tokens) *out_n_tokens = 0;
+    return 0;
+  }
+  if (enc_rc != 0) return enc_rc;
+  if (cancel_cb && cancel_cb(user_data)) return 1;
+
+  auto detok_vec = [&](const std::vector<NemoAneToken>& v) {
+    std::vector<int32_t> ids(v.size());
+    for (size_t i = 0; i < v.size(); ++i) ids[i] = v[i].token_id;
+    return ctx->detokenizer.text(ids.data(), (int32_t)ids.size());
+  };
+
+  double t_dec0 = now_ms();
+  std::vector<NemoAneToken> toks;
+  std::vector<RnntDecoder::NBestItem> nbest;
+  std::vector<RnntDecoder::NBestItem>* nbest_ptr = (out_nbest_json && out_nbest_json_cap > 0) ? &nbest : nullptr;
+  bool want_merge_first = (mode == 3 || mode == 4);
+  bool beam_only = (mode == 1 || mode == 3);
+  bool hybrid = (mode == 2 || mode == 4);
+  int beam_triggered = 0;
+  std::string txt;
+
+  if (beam_only) {
+    int rc = ctx->decoder.decode_beam_ex(enc_proj.data(), valid_enc, cancel_cb, user_data, toks, want_merge_first, nbest_ptr);
+    if (rc == 1) return 1;
+    txt = detok_vec(toks);
+    beam_triggered = 1;
+  } else {
+    int rc = ctx->decoder.decode_greedy(enc_proj.data(), valid_enc, cancel_cb, user_data, toks);
+    if (rc == 1) return 1;
+    txt = detok_vec(toks);
+    if (hybrid) {
+      int g_chars = count_speech_codepoints(txt);
+      double audio_sec = (double)n_samples / 16000.0;
+      if (audio_sec >= 1.5 && (double)g_chars < 3.0 * audio_sec) {
+        beam_triggered = 1;
+        std::vector<NemoAneToken> beam_toks;
+        int b_rc = ctx->decoder.decode_beam_ex(enc_proj.data(), valid_enc, cancel_cb, user_data, beam_toks, want_merge_first, nbest_ptr);
+        if (b_rc == 1) return 1;
+        std::string txt_b = detok_vec(beam_toks);
+        if (count_speech_codepoints(txt_b) > g_chars) {
+          toks = std::move(beam_toks);
+          txt = std::move(txt_b);
+        }
+      }
+    }
+  }
+  if (out_beam_triggered) *out_beam_triggered = beam_triggered;
+
+  if (out_nbest_json && out_nbest_json_cap > 0 && !nbest.empty()) {
+    std::string js = "[";
+    for (size_t r = 0; r < nbest.size(); ++r) {
+      if (r > 0) js += ",";
+      std::string cand_txt = nbest[r].labels.empty()
+          ? ""
+          : ctx->detokenizer.text(nbest[r].labels.data(), (int32_t)nbest[r].labels.size());
+      char buf[256];
+      std::snprintf(
+          buf,
+          sizeof(buf),
+          "{\"rank\":%zu,\"raw_score\":%.6f,\"norm_score\":%.6f,\"n_tokens\":%zu,\"text\":\"",
+          r + 1,
+          nbest[r].raw_score,
+          nbest[r].norm_score,
+          nbest[r].labels.size());
+      js += buf;
+      js += json_escape(cand_txt);
+      js += "\"}";
+    }
+    js += "]";
+    if (js.size() < out_nbest_json_cap) {
+      std::memcpy(out_nbest_json, js.c_str(), js.size() + 1);
+    }
+  }
+
+  if (out_n_tokens) *out_n_tokens = (int32_t)toks.size();
+  if (out_tokens && max_tokens > 0) {
+    int32_t copy_n = std::min<int32_t>(max_tokens, (int32_t)toks.size());
+    std::memcpy(out_tokens, toks.data(), (size_t)copy_n * sizeof(NemoAneToken));
+  }
+  std::snprintf(out_text, out_text_cap, "%s", txt.c_str());
+  double t_end = now_ms();
+  {
+    std::lock_guard<std::mutex> lk(ctx->timings_mu);
+    ctx->last_timings = NemoAneTimings{
+        frontend_ms,
+        predict_ms,
+        output_copy_ms,
+        t_end - t_dec0,
+        t_end - t_total0,
+        bucket_mel,
+        mel_frames,
+        valid_enc,
+    };
+  }
+  return 0;
+}
+
+int nemo_ane_inspect_features(
+    void* handle,
+    const float* samples,
+    int32_t n_samples,
+    int32_t pad_samples,
+    NemoAneFeatures* out) {
+  if (!handle || !samples || n_samples <= 0 || !out) return -1;
+  auto* ctx = static_cast<NemoAneContext*>(handle);
+  if (ctx->retired.load(std::memory_order_acquire)) return -2;
+
+  int mel_frames = 0, valid_enc = 0, bucket_mel = 0;
+  double frontend_ms = 0.0, predict_ms = 0.0, output_copy_ms = 0.0;
+  std::vector<float> mel, enc_proj;
+  int rc = run_ane_frontend_and_encode(
+      ctx, samples, n_samples, pad_samples, nullptr, nullptr,
+      mel_frames, valid_enc, bucket_mel, frontend_ms, predict_ms, output_copy_ms, &mel, enc_proj);
+  if (rc == 10) {
+    *out = NemoAneFeatures{mel_frames, 0, 0, 0.0, 0.0, 0.0};
+    return 0;
+  }
+  if (rc != 0) return rc;
+
+  double mel_sum = 0.0, mel_sq = 0.0;
+  for (float v : mel) {
+    mel_sum += (double)v;
+    mel_sq += (double)v * (double)v;
+  }
+  double mel_n = (double)std::max<size_t>(1, mel.size());
+  double mel_mean = mel_sum / mel_n;
+  double mel_std = std::sqrt(std::max(0.0, mel_sq / mel_n - mel_mean * mel_mean));
+
+  double enc_sq = 0.0;
+  for (float v : enc_proj) enc_sq += (double)v * (double)v;
+  *out = NemoAneFeatures{
+      mel_frames,
+      valid_enc,
+      bucket_mel,
+      mel_mean,
+      mel_std,
+      std::sqrt(enc_sq),
+  };
   return 0;
 }
 

@@ -146,3 +146,144 @@ def test_asr_cli_rejects_manifest_mismatch(tmp_path):
         text=True,
     )
     assert proc.returncode == 2
+
+
+def test_b4b_diag_parity_nbest_and_beam_helpers():
+    from p0.stage8_eval.run_b4b_asr_diag import (
+        select_parity_cohort,
+        summarize_beam_comparison,
+        summarize_nbest,
+        summarize_parity,
+    )
+
+    rows = [
+        {"unit_id": "u0", "target_start": 300, "reference_ja": "あ", "hyp_ja": "あ", "S": 0, "D": 0, "I": 0, "N": 1, "cer_v2": 0.0},
+        {"unit_id": "u1", "target_start": 100, "reference_ja": "あいう", "hyp_ja": "あえう", "S": 1, "D": 0, "I": 0, "N": 3, "cer_v2": 0.333},
+        {"unit_id": "u2", "target_start": 200, "reference_ja": "かきくけ", "hyp_ja": "かきくけ", "S": 0, "D": 0, "I": 0, "N": 4, "cer_v2": 0.0},
+        {"unit_id": "u3", "target_start": 50, "reference_ja": "さし", "hyp_ja": "", "S": 0, "D": 2, "I": 0, "N": 2, "cer_v2": 1.0},
+    ]
+    cohort = select_parity_cohort(rows, n_hard=1, n_ctrl=1)
+    # Hardest unit is u3 (2 edits), largest zero-error ctrl is u2 (N=4); output sorted by target_start.
+    assert [r["unit_id"] for r in cohort] == ["u3", "u2"]
+
+    ref_rows = [
+        {"unit_id": "a", "reference_ja": "あいう", "hyp_ja": "あいう", "S": 0, "D": 0, "I": 0, "N": 3},
+        {"unit_id": "b", "reference_ja": "かき", "hyp_ja": "か", "S": 0, "D": 1, "I": 0, "N": 2},
+    ]
+    cand_rows = [
+        {"unit_id": "a", "reference_ja": "あいう", "hyp_ja": "あえう", "S": 1, "D": 0, "I": 0, "N": 3},
+        {"unit_id": "b", "reference_ja": "かき", "hyp_ja": "かき", "S": 0, "D": 0, "I": 0, "N": 2},
+    ]
+    parity = summarize_parity(ref_rows, cand_rows)
+    assert parity["units"] == 2
+    assert parity["exact_text_match"] == 0
+    assert parity["better_units"] == 1
+    assert parity["worse_units"] == 1
+    assert parity["ref_ok_cand_err"] == 1
+    assert parity["cand_ok_ref_err"] == 1
+    assert parity["net_edit_delta"] == 0
+
+    nbest_summary = summarize_nbest([
+        {
+            "unit_id": "n0",
+            "reference_ja": "あいう",
+            "hyp_ja": "あえう",
+            "S": 1,
+            "D": 0,
+            "I": 0,
+            "N": 3,
+            "nbest": [
+                {"rank": 1, "norm_score": -0.2, "text": "あえう"},
+                {"rank": 2, "norm_score": -0.5, "text": "あいう"},
+            ],
+        },
+        {
+            "unit_id": "n1_empty",
+            "reference_ja": "か",
+            "hyp_ja": "",
+            "S": 0,
+            "D": 1,
+            "I": 0,
+            "N": 1,
+            "nbest": [],
+        },
+    ])
+    assert nbest_summary["units"] == 2
+    assert nbest_summary["N"] == 4
+    assert nbest_summary["top1_dist"] == 2
+    assert nbest_summary["oracle_top4_dist"] == 1
+    assert nbest_summary["edit_reduction"] == 1
+    assert nbest_summary["recoverable_err_units"] == 1
+    assert nbest_summary["exact_zero_err_recoverable_units"] == 1
+    assert abs(nbest_summary["mean_top1_top2_norm_margin"] - 0.3) < 1e-6
+
+    base = [
+        {
+            "unit_id": "x0",
+            "reference_ja": "あ",
+            "hyp_ja": "あ",
+            "S": 0,
+            "D": 0,
+            "I": 0,
+            "N": 1,
+            "beam_triggered": False,
+            "token_frames": [10],
+            "timing": {"decode_ms": 2.0, "total_ms": 10.0},
+        },
+        {
+            "unit_id": "x1",
+            "reference_ja": "かき",
+            "hyp_ja": "か",
+            "S": 0,
+            "D": 1,
+            "I": 0,
+            "N": 2,
+            "beam_triggered": True,
+            "token_frames": [12],
+            "timing": {"decode_ms": 20.0, "total_ms": 30.0},
+        },
+    ]
+    exp = [
+        {
+            "unit_id": "x0",
+            "reference_ja": "あ",
+            "hyp_ja": "あ",
+            "S": 0,
+            "D": 0,
+            "I": 0,
+            "N": 1,
+            "beam_triggered": False,
+            "token_frames": [11],
+            "timing": {"decode_ms": 2.5, "total_ms": 11.0},
+        },
+        {
+            "unit_id": "x1",
+            "reference_ja": "かき",
+            "hyp_ja": "かき",
+            "S": 0,
+            "D": 0,
+            "I": 0,
+            "N": 2,
+            "beam_triggered": True,
+            "token_frames": [12, 15],
+            "timing": {"decode_ms": 24.0, "total_ms": 34.0},
+        },
+    ]
+    all_cmp = summarize_beam_comparison(base, exp, triggered_only=False)
+    trig_cmp = summarize_beam_comparison(base, exp, triggered_only=True)
+    assert all_cmp["units"] == 2
+    assert all_cmp["base"]["failed_units"] == 0
+    assert all_cmp["base"]["empty_units"] == 0
+    assert all_cmp["changed_text_units"] == 1
+    assert all_cmp["same_text_diff_frames_units"] == 1
+    assert trig_cmp["units"] == 1
+    assert trig_cmp["better_units"] == 1
+    assert trig_cmp["net_edit_delta"] == -1
+
+    import pytest
+
+    with pytest.raises(ValueError, match="missing unit_id"):
+        summarize_parity(ref_rows, [cand_rows[0], {**cand_rows[1], "unit_id": "mismatch"}])
+    with pytest.raises(ValueError, match="missing unit_id"):
+        summarize_beam_comparison(base, [exp[0], {**exp[1], "unit_id": "mismatch"}])
+
