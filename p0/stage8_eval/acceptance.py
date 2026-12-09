@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 
@@ -80,7 +81,7 @@ def _eval_g1_lifecycle(cand: dict[str, Any], thresholds: dict[str, Any]) -> tupl
         "silent_final_drops",
         "out_of_order_final_accepts",
     )
-    if any(lc.get(f) is None for f in required_fields):
+    if any(type(lc.get(field)) is not int or lc[field] < 0 for field in required_fields):
         return "BLOCKED", ["MISSING_LIFECYCLE_TELEMETRY"]
     cfg = thresholds.get("lifecycle") or {}
     checks = [
@@ -234,6 +235,82 @@ def _eval_g4_quality_and_review(
     return "PASS", ["G4_QUALITY_AND_REVIEW_OK"]
 
 
+def _eval_short_playback(
+    report: dict[str, Any], thresholds: dict[str, Any], stability_verdict: str,
+) -> dict[str, Any]:
+    roles = report.get("roles") or {}
+    expected_units = report.get("expected_eligible_units")
+    swap_limit = float((thresholds.get("resources") or {}).get("swap_growth_stop_mib", 256.0))
+    reasons = []
+    playback_hashes = set()
+    statuses = [stability_verdict]
+    for role_name in ("deployed", "candidate", "subtitles_off"):
+        run = roles.get(role_name, {})
+        duration = run.get("duration_s")
+        duration_actual = run.get("duration_actual_s")
+        current_time = run.get("current_time_s")
+        if (
+            duration != 120 or run.get("media_start_s") != 0 or run.get("ended") is not True
+            or run.get("page_visible") is not True
+            or duration_actual is None or not 119.95 <= float(duration_actual) <= 120.25
+            or current_time is None or not 119.95 <= float(current_time) <= 120.25
+        ):
+            reasons.append(f"PLAYBACK_120S_UNVERIFIED_{role_name.upper()}")
+        abort = run.get("resource_abort")
+        swap = run.get("swap_growth_mib")
+        if type(abort) is not bool or swap is None or type(swap) is bool or not math.isfinite(float(swap)):
+            reasons.append(f"MISSING_RESOURCE_TELEMETRY_{role_name.upper()}")
+        elif abort is True or float(swap) > swap_limit:
+            statuses.append("FAIL")
+            reasons.append(f"RESOURCE_LIMIT_EXCEEDED_{role_name.upper()}")
+        playback_hash = run.get("playback_media_sha256")
+        if playback_hash:
+            playback_hashes.add(playback_hash)
+        else:
+            reasons.append(f"PLAYBACK_MEDIA_HASH_MISSING_{role_name.upper()}")
+        if role_name == "subtitles_off":
+            continue
+        g1_status, g1_reasons = _eval_g1_lifecycle(run, thresholds)
+        statuses.append(g1_status)
+        if g1_status != "PASS":
+            reasons.extend(f"{reason}_{role_name.upper()}" for reason in g1_reasons)
+        lifecycle = run.get("lifecycle")
+        if not isinstance(lifecycle, dict):
+            lifecycle = {}
+        extra_counts = [lifecycle.get(field) for field in
+                        ("duplicate_cue_terminals", "protocol_decode_errors", "backend_errors")]
+        drained = lifecycle.get("drain_finished")
+        if drained is False or run.get("drain_outcome") == "drain_timeout":
+            statuses.append("FAIL")
+            reasons.append(f"WEBSOCKET_DRAIN_FAILED_{role_name.upper()}")
+        elif drained is not True or run.get("drain_outcome") != "socket_closed":
+            reasons.append(f"WEBSOCKET_DRAIN_UNVERIFIED_{role_name.upper()}")
+        if any(type(value) is not int or value < 0 for value in extra_counts):
+            reasons.append(f"PROTOCOL_LIFECYCLE_UNVERIFIED_{role_name.upper()}")
+        elif any(extra_counts):
+            statuses.append("FAIL")
+            reasons.append(f"PROTOCOL_LIFECYCLE_ERRORS_{role_name.upper()}")
+        aligned = run.get("structural_dom") or {}
+        if (
+            aligned.get("status") != "MEASURED" or not aligned.get("structural_visible_n")
+            or type(expected_units) is not int or expected_units <= 0
+            or aligned.get("eligible_n") != expected_units
+        ):
+            reasons.append(f"UNIT_ALIGNED_DOM_UNVERIFIED_{role_name.upper()}")
+        elif aligned.get("all_unit_audio_spans_captured") is False:
+            statuses.append("FAIL")
+            reasons.append(f"UNIT_AUDIO_CAPTURE_INCOMPLETE_{role_name.upper()}")
+        elif aligned.get("all_unit_audio_spans_captured") is not True:
+            reasons.append(f"UNIT_AUDIO_CAPTURE_UNVERIFIED_{role_name.upper()}")
+    if stability_verdict != "PASS":
+        reasons.append("PLAYBACK_STABILITY_GATE_NOT_PASSED")
+    if len(playback_hashes) > 1:
+        reasons.append("PLAYBACK_MEDIA_HASH_MISMATCH")
+        return {"status": "FAIL", "reasons": reasons}
+    status = _worst_verdict([*statuses, "BLOCKED" if reasons else "PASS"])
+    return {"status": status, "reasons": reasons or ["PLAYBACK_120S_AND_STRUCTURAL_DOM_MEASURED"]}
+
+
 def evaluate_gates(
     report: dict[str, Any],
     thresholds: dict[str, Any],
@@ -256,11 +333,13 @@ def evaluate_gates(
         g4_st, g4_rs = gates["g4_quality_and_review"]
         gates["g4_quality_and_review"] = {"status": g4_st, "reasons": g4_rs}
         verdict = _worst_verdict([g["status"] for g in gates.values()])
+        stability_verdict = _worst_verdict([g0_status])
         return {
             "schema_version": "stage8-t7-acceptance-v1",
             "promotion_tier": promotion_tier,
             "verdict": verdict,
-            "stability_verdict": _worst_verdict([g0_status]),
+            "stability_verdict": stability_verdict,
+            "short_playback_acceptance": _eval_short_playback(report, thresholds, stability_verdict),
             "gates": gates,
         }
 
@@ -285,5 +364,6 @@ def evaluate_gates(
         "promotion_tier": promotion_tier,
         "verdict": verdict,
         "stability_verdict": stability_verdict,
+        "short_playback_acceptance": _eval_short_playback(report, thresholds, stability_verdict),
         "gates": gates,
     }

@@ -1,8 +1,10 @@
 // Stage 8 Parameterized Real Chrome Runner
 // Reads frozen manifest.json; never overrides manifest fields; writes exclusively to manifest.execution.output_dir.
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { createReadStream, createWriteStream, existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -36,7 +38,8 @@ if (args.arm !== undefined && args.arm !== manifest.arm?.arm_id) {
   console.error(`--arm=${args.arm} disagrees with manifest.arm.arm_id=${manifest.arm?.arm_id}`);
   process.exit(2);
 }
-const outDir = resolve(manifest.execution?.output_dir || '');
+if (!manifest.execution?.output_dir) throw Error('Manifest is missing execution.output_dir');
+const outDir = resolve(manifest.execution.output_dir);
 if (args.out !== undefined && resolve(args.out) !== outDir) {
   console.error(`--out=${resolve(args.out)} disagrees with manifest.execution.output_dir=${outDir}`);
   process.exit(2);
@@ -59,18 +62,35 @@ const MAX_PLAY_S = Number(manifestDur || 0);
 const BASELINE_ROLE = manifest.arm?.baseline_role || 'corrected';
 const SUBTITLES_OFF = BASELINE_ROLE === 'subtitles_off';
 const PROFILE_ID = process.env.TEST_PROFILE || 'm1-pro-nemo';
-const PYTHON_BIN = process.env.PYTHON_BIN || '/Users/luo/Documents/github/jp-live-video-tanslate/engine/.venv/bin/python';
-const CACHE_ROOT = process.env.MODEL_CACHE_ROOT || (
-  existsSync(join(ROOT, '.model-cache'))
-    ? join(ROOT, '.model-cache')
-    : '/Users/luo/Documents/github/jp-live-video-tanslate/.model-cache'
-);
+const PYTHON_BIN = process.env.PYTHON_BIN || join(ROOT, 'engine/.venv/bin/python');
+const CACHE_ROOT = process.env.MODEL_CACHE_ROOT || join(ROOT, '.model-cache');
+const CHROME_BIN = process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const thresholdsBytes = await readFile(manifest.thresholds.path);
+const thresholds = JSON.parse(thresholdsBytes);
+if (createHash('sha256').update(thresholdsBytes).digest('hex') !== manifest.thresholds.sha256) {
+  throw Error('Threshold file disagrees with the frozen manifest hash');
+}
+const startingMemory = systemMemory();
+
+async function hashFile(path) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest('hex');
+}
 
 await mkdir(outDir, { recursive: true });
+if (existsSync(join(outDir, 'chrome_run_summary.json'))) throw Error('Choose a new output directory for each run');
 await writeFile(join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+if (startingMemory.memory_pressure !== 1 || startingMemory.swap_used_mib === null) {
+  await writeFile(join(outDir, 'chrome_run_failure.json'), JSON.stringify({
+    run_id: manifest.run_id, status: 'BLOCKED', starting_memory: startingMemory,
+    error: 'Playback preflight requires normal memory pressure and readable swap',
+  }, null, 2) + '\n');
+  process.exit(2);
+}
 const scratchDir = await mkdtemp(join(tmpdir(), 'stage8-chrome-'));
 const extDir = process.env.EXT_DIAG_DIR || join(scratchDir, 'ext-diag');
-if (!process.env.EXT_DIAG_DIR) {
+if (!SUBTITLES_OFF && !process.env.EXT_DIAG_DIR) {
   execFileSync('node', ['build.mjs'], {
     cwd: join(ENGINE_ROOT, 'extension'),
     env: { ...process.env, SUBTITLE_DIAGNOSTIC_DIST: extDir },
@@ -84,15 +104,19 @@ if (!mediaPath || !existsSync(mediaPath)) {
   await rm(scratchDir, { recursive: true, force: true });
   process.exit(2);
 }
-if (!mediaPath.toLowerCase().endsWith('.mp4')) {
+if (await hashFile(mediaPath) !== manifest.data.media_sha256) throw Error('Source media disagrees with the manifest');
+if (MAX_PLAY_S > 0 || !mediaPath.toLowerCase().endsWith('.mp4')) {
   const remuxMp4 = join(scratchDir, 'media.mp4');
-  const ffArgs = ['-v', 'error', '-y'];
-  if (MAX_PLAY_S > 0) ffArgs.push('-t', String(MAX_PLAY_S + 15));
-  ffArgs.push('-i', mediaPath, '-c', 'copy', remuxMp4);
+  const ffArgs = ['-v', 'error', '-y', '-i', mediaPath, '-map', '0:v:0',
+    '-map', manifest.data.audio_track || '0:a:0'];
+  // A real media EOF exercises the extension's audio flush and protocol drain.
+  if (MAX_PLAY_S > 0) ffArgs.push('-t', String(MAX_PLAY_S));
+  ffArgs.push('-c', 'copy', '-movflags', '+faststart', remuxMp4);
   execFileSync('ffmpeg', ffArgs, { stdio: 'inherit' });
   mediaPath = remuxMp4;
 }
 const videoLen = (await stat(mediaPath)).size;
+const playbackMediaSha = await hashFile(mediaPath);
 
 function serveVideo(req, res) {
   const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '');
@@ -105,7 +129,9 @@ function serveVideo(req, res) {
   };
   if (range) headers['Content-Range'] = `bytes ${start}-${end}/${videoLen}`;
   res.writeHead(range ? 206 : 200, headers);
-  createReadStream(mediaPath, { start, end }).pipe(res);
+  const media = createReadStream(mediaPath, { start, end });
+  res.on('close', () => media.destroy());
+  media.pipe(res);
 }
 
 const site = createServer((req, res) => {
@@ -120,7 +146,7 @@ await new Promise((r) => site.listen(0, '127.0.0.1', r));
 const baseUrl = `http://127.0.0.1:${site.address().port}`;
 
 const chromeProfile = join(scratchDir, 'chrome-profile');
-const chrome = spawn('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', [
+const chrome = spawn(CHROME_BIN, [
   '--remote-debugging-pipe',
   '--enable-unsafe-extension-debugging',
   '--user-data-dir=' + chromeProfile,
@@ -140,9 +166,14 @@ const cdpDiagStream = createWriteStream(join(outDir, 'cdp_diagnostics.jsonl'));
 const domEventsStream = createWriteStream(join(outDir, 'dom_events.jsonl'));
 const clockAnchorsStream = createWriteStream(join(outDir, 'clock_anchors.jsonl'));
 const procSamplesStream = createWriteStream(join(outDir, 'proc_samples.jsonl'));
+const lifecycleStream = createWriteStream(join(outDir, 'websocket_lifecycle.jsonl'));
+const capturedPcmStream = createWriteStream(join(outDir, 'captured_pcm.jsonl'), { mode: 0o600 });
 
 const calls = new Map();
 const targetSessions = new Map();
+const sockets = new Map();
+const visibleCues = [];
+const readySessions = [];
 const diagCounts = {
   first_pcm_sent: 0,
   ws_received: 0,
@@ -154,6 +185,57 @@ const domKindCounts = { preview: 0, final_token_stream: 0, final: 0, unknown: 0 
 const domEventCounts = { total: 0, streaming: 0, final: 0, status: 0, empty: 0 };
 let nextId = 0;
 let pending = '';
+
+function observeSocket(event) {
+  const p = event.params;
+  const networkId = `${event.sessionId}:${p.requestId}`;
+  if (event.method === 'Network.webSocketCreated') {
+    if (p.url === 'ws://127.0.0.1:18765/v1/captions') {
+      sockets.set(networkId, { pcms: 0, finals: [], terminalSeqs: new Set(), errors: [], frameErrors: [],
+        protocolErrors: 0, duplicateTerminals: 0 });
+    }
+    return;
+  }
+  const socket = sockets.get(networkId);
+  if (!socket) return;
+  const write = (row) => {
+    const record = { request_id: networkId, t_monotonic_s: p.timestamp, ...row };
+    lifecycleStream.write(JSON.stringify(record) + '\n');
+  };
+  if (event.method === 'Network.webSocketClosed') {
+    socket.closed = true;
+    write({ type: 'socket_closed' });
+  } else if (event.method === 'Network.webSocketFrameError') {
+    socket.frameErrors.push(p.errorMessage);
+    write({ type: 'frame_error', message: p.errorMessage });
+  } else if (event.method === 'Network.webSocketFrameSent' && p.response.opcode === 2) {
+    // The start frame contains credentials. Persist only the binary PCM frames.
+    socket.pcms++;
+    capturedPcmStream.write(JSON.stringify({
+      request_id: networkId, session_id: socket.sessionId, pcm_b64: p.response.payloadData,
+    }) + '\n');
+  } else if (event.method === 'Network.webSocketFrameReceived' && p.response.opcode === 1) {
+    let frame;
+    try { frame = JSON.parse(p.response.payloadData); }
+    catch {
+      socket.protocolErrors++;
+      write({ type: 'malformed_protocol_frame' });
+      return;
+    }
+    if (frame.type === 'caption' || frame.type === 'caption_discard') {
+      if (socket.terminalSeqs.has(frame.seq)) socket.duplicateTerminals++;
+      socket.terminalSeqs.add(frame.seq);
+    }
+    switch (frame.type) {
+      case 'ready': socket.sessionId = frame.session_id; break;
+      case 'caption': socket.finals.push(frame.seq); break;
+      case 'finished': socket.finished = true; break;
+      case 'error': socket.errors.push(frame.code); break;
+    }
+    write({ type: frame.type, session_id: frame.session_id, seq: frame.seq, code: frame.code,
+      start_sample: frame.start_sample, end_sample: frame.end_sample, delta_kind: frame.delta_kind });
+  }
+}
 
 function cdp(method, params = {}, sessionId = undefined, timeoutMs = 20000) {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -179,6 +261,8 @@ chrome.stdio[4].setEncoding('utf8').on('data', (chunk) => {
         targetSessions.set(tid, sid);
         cdp('Runtime.enable', {}, sid).catch(() => {});
       }
+    } else if (event.method?.startsWith('Network.webSocket')) {
+      observeSocket(event);
     } else if (event.method === 'Runtime.consoleAPICalled' && event.params?.args?.length >= 2) {
       const tag = event.params.args[0]?.value;
       const raw = event.params.args[1]?.value;
@@ -188,7 +272,9 @@ chrome.stdio[4].setEncoding('utf8').on('data', (chunk) => {
           try {
             const obj = JSON.parse(raw);
             if (obj.stage && Object.hasOwn(diagCounts, obj.stage)) diagCounts[obj.stage]++;
+            if (obj.stage === 'ws_received' && obj.type === 'ready') readySessions.push(obj);
             if (obj.stage === 'dom_visible' || obj.stage === 'dom_update') {
+              visibleCues.push(obj);
               const k = obj.kind || 'unknown';
               domKindCounts[k] = (domKindCounts[k] || 0) + 1;
             }
@@ -203,8 +289,6 @@ chrome.stdio[4].setEncoding('utf8').on('data', (chunk) => {
             else if (obj.is_streaming) domEventCounts.streaming++;
             else domEventCounts.final++;
           } catch {}
-        } else if (tag === 'stage8-clock-anchor') {
-          clockAnchorsStream.write(raw + '\n');
         }
       }
     }
@@ -233,16 +317,19 @@ async function openTab(url) {
 async function ensureOffscreenRuntimeEnabled(extId) {
   const { targetInfos } = await cdp('Target.getTargets', {});
   for (const t of targetInfos) {
-    if (t.url?.includes(extId) && t.url?.includes('offscreen.html') && !targetSessions.has(t.targetId)) {
-      try {
+    if (t.url === `chrome-extension://${extId}/offscreen.html`) {
+      let sid = targetSessions.get(t.targetId);
+      if (!sid) {
         const { sessionId } = await cdp('Target.attachToTarget', { targetId: t.targetId, flatten: true });
-        if (!targetSessions.has(t.targetId)) {
-          targetSessions.set(t.targetId, sessionId);
-          await cdp('Runtime.enable', {}, sessionId);
-        }
-      } catch {}
+        sid = targetSessions.get(t.targetId) || sessionId;
+        targetSessions.set(t.targetId, sid);
+      }
+      await cdp('Runtime.enable', {}, sid);
+      await cdp('Network.enable', {}, sid);
+      return true;
     }
   }
+  return false;
 }
 
 async function evaluate(tab, expression, userGesture = false) {
@@ -261,11 +348,47 @@ async function until(fn, timeoutMs, name) {
   throw Error(`${name} timeout`);
 }
 
+function systemMemory() {
+  try {
+    const report = execFileSync('/usr/sbin/sysctl', ['vm.swapusage', 'kern.memorystatus_vm_pressure_level'], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const swap = /\bused\s*=\s*([\d.]+)([KMGT])/.exec(report);
+    const level = /kern\.memorystatus_vm_pressure_level:\s*([124])\b/.exec(report);
+    return {
+      swap_used_mib: swap ? Number(swap[1]) * { K: 1 / 1024, M: 1, G: 1024, T: 1024 ** 2 }[swap[2]] : null,
+      // The sysctl exports dispatch pressure flags: normal=1, warning=2, critical=4.
+      memory_pressure: level ? Number(level[1]) : null,
+    };
+  } catch {
+    return { swap_used_mib: null, memory_pressure: null };
+  }
+}
+
 function startProcSampler(srvPid, chromePid) {
   let stop = false;
   const samples = [];
+  let warningSince = startingMemory.memory_pressure > 1 ? performance.now() : null;
+  let maxSwapGrowth = startingMemory.swap_used_mib === null ? null : 0;
+  let abortReason = null;
+  let completeMemory = startingMemory.swap_used_mib !== null && startingMemory.memory_pressure !== null;
   const timer = (async () => {
     while (!stop) {
+      const row = { t_ms: Date.now(), ...systemMemory() };
+      const sampleAt = performance.now();
+      if (row.memory_pressure > 1) {
+        warningSince ??= sampleAt;
+        if (sampleAt - warningSince >= thresholds.resources.yellow_or_red_pressure_stop_s * 1000) {
+          abortReason ??= 'sustained_memory_pressure';
+        }
+      } else {
+        warningSince = null;
+      }
+      if (row.swap_used_mib !== null && maxSwapGrowth !== null) {
+        maxSwapGrowth = Math.max(maxSwapGrowth, row.swap_used_mib - startingMemory.swap_used_mib);
+        if (maxSwapGrowth > thresholds.resources.swap_growth_stop_mib) abortReason ??= 'swap_growth';
+      }
+      completeMemory &&= row.swap_used_mib !== null && row.memory_pressure !== null;
       try {
         const out = execFileSync('ps', ['-axo', 'pid=,ppid=,rss=,%cpu=,comm='], { encoding: 'utf8' });
         const rows = out.trim().split('\n').map((ln) => {
@@ -273,17 +396,21 @@ function startProcSampler(srvPid, chromePid) {
           return m ? { pid: +m[1], ppid: +m[2], rss_kb: +m[3], cpu: +m[4], comm: m[5] } : null;
         }).filter(Boolean);
         const srv = srvPid ? rows.find((r) => r.pid === srvPid) : null;
-        const chromeRows = rows.filter((r) => r.pid === chromePid || r.ppid === chromePid || r.comm.includes('Google Chrome'));
-        const row = {
-          t_ms: Date.now(),
+        const chromeFamily = new Set([chromePid]);
+        for (let prevSize = 0; prevSize !== chromeFamily.size;) {
+          prevSize = chromeFamily.size;
+          for (const row of rows) if (chromeFamily.has(row.ppid)) chromeFamily.add(row.pid);
+        }
+        const chromeRows = rows.filter((r) => chromeFamily.has(r.pid));
+        Object.assign(row, {
           srv_rss_mib: srv ? +(srv.rss_kb / 1024).toFixed(1) : 0,
           srv_cpu_pct: srv ? srv.cpu : 0,
           chrome_rss_mib: +chromeRows.reduce((s, x) => s + x.rss_kb / 1024, 0).toFixed(1),
           chrome_cpu_pct: +chromeRows.reduce((s, x) => s + x.cpu, 0).toFixed(1),
-        };
-        samples.push(row);
-        procSamplesStream.write(JSON.stringify(row) + '\n');
+        });
       } catch {}
+      samples.push(row);
+      procSamplesStream.write(JSON.stringify(row) + '\n');
       await sleep(1000);
     }
   })();
@@ -294,6 +421,12 @@ function startProcSampler(srvPid, chromePid) {
       return samples;
     },
     samples,
+    resourceStatus: () => ({
+      starting_memory: startingMemory,
+      swap_growth_mib: completeMemory ? +maxSwapGrowth.toFixed(2) : null,
+      resource_abort: abortReason ? true : completeMemory ? false : null,
+      resource_abort_reason: abortReason,
+    }),
   };
 }
 
@@ -361,25 +494,73 @@ async function installStage8DomProbe(tab) {
       for (const h of document.querySelectorAll('div[data-local-video-subtitle]')) attachHost(h);
     }, 500);
 
-    setInterval(() => {
+    const anchors = window.__stage8Anchors = [];
+    function sampleClock() {
       const q = v.getVideoPlaybackQuality();
-      console.debug('stage8-clock-anchor', JSON.stringify({
-        t_ms: performance.timeOrigin + performance.now(),
-        perf_now_ms: performance.now(),
+      const now = performance.now();
+      anchors.push({
+        t_ms: performance.timeOrigin + now,
+        perf_now_ms: now,
         media_time: Number(v.currentTime.toFixed(4)),
         paused: v.paused,
+        seeking: v.seeking,
         ended: v.ended,
         playback_rate: v.playbackRate,
         total_frames: q.totalVideoFrames,
         dropped_frames: q.droppedVideoFrames,
-      }));
-    }, 5000);
+      });
+      requestAnimationFrame(sampleClock);
+    }
+    requestAnimationFrame(sampleClock);
   })()`);
 }
 
+function summarizeLifecycle() {
+  const sessions = [...sockets.values()];
+  if (!sessions.some((socket) => socket.sessionId && socket.pcms > 0)) return null;
+  const finals = visibleCues.filter((cue) => cue.kind === 'final');
+  const finalKeys = new Set(finals.map((cue) => `${cue.session_id}:${cue.seq}`));
+  const socketsBySession = new Map(sessions.map((socket) => [socket.sessionId, socket]));
+  const hiddenFinals = sessions.reduce((total, socket) => total + socket.finals.filter((seq) =>
+    !finalKeys.has(`${socket.sessionId}:${seq}`)).length, 0);
+  const missingTerminalKeys = new Set();
+  for (const cue of visibleCues) {
+    if (cue.kind === 'final') continue;
+    if (!socketsBySession.get(cue.session_id)?.terminalSeqs.has(cue.seq)) {
+      missingTerminalKeys.add(`${cue.session_id}:${cue.seq}`);
+    }
+  }
+  let oldEpochCommits = 0;
+  let outOfOrderFinals = sessions.reduce((sum, socket) => sum + socket.finals.filter((seq, idx) =>
+    idx > 0 && seq <= socket.finals[idx - 1]).length, 0);
+  const lastFinalSeqs = new Map();
+  for (const final of finals) {
+    const current = readySessions.findLast((ready) => ready.t <= final.t);
+    if (!current || current.session_id !== final.session_id || current.epoch !== final.epoch) oldEpochCommits++;
+    if (lastFinalSeqs.has(final.session_id) && final.seq <= lastFinalSeqs.get(final.session_id)) outOfOrderFinals++;
+    lastFinalSeqs.set(final.session_id, final.seq);
+  }
+  return {
+    new_disconnects: sessions.filter((socket) => (socket.closed || socket.frameErrors.length > 0) && !socket.finished).length,
+    new_overloads: sessions.flatMap((socket) => socket.errors).filter((code) => code === 'overloaded').length,
+    old_epoch_commits: readySessions.length > 0 ? oldEpochCommits : null,
+    silent_final_drops: hiddenFinals + missingTerminalKeys.size,
+    out_of_order_final_accepts: outOfOrderFinals,
+    duplicate_cue_terminals: sessions.reduce((sum, socket) => sum + socket.duplicateTerminals, 0),
+    protocol_decode_errors: sessions.reduce((sum, socket) => sum + socket.protocolErrors, 0),
+    backend_errors: sessions.reduce((sum, socket) => sum + socket.errors.length, 0),
+    ws_finals: sessions.reduce((sum, socket) => sum + socket.finals.length, 0),
+    dom_finals: finals.length,
+    drain_finished: sessions.length === 1 && sessions[0].finished === true,
+    captured_pcm_frames: sessions.reduce((sum, socket) => sum + socket.pcms, 0),
+  };
+}
+
 let service;
+let srvLog;
 let extId;
 let extTarget;
+let sampler;
 const summary = {
   schema_version: 'stage8-chrome-summary-v1',
   run_id: manifest.run_id,
@@ -389,6 +570,7 @@ const summary = {
   profile_id: PROFILE_ID,
   duration_s: MAX_PLAY_S,
   output_dir: outDir,
+  playback_media_sha256: playbackMediaSha,
 };
 
 try {
@@ -399,18 +581,43 @@ try {
     const loadedExt = await cdp('Extensions.loadUnpacked', { path: extDir });
     extId = loadedExt.id;
     summary.extension_id = extId;
+    const extArtifacts = await Promise.all((await readdir(extDir)).sort().map(async (name) =>
+      [name, await hashFile(join(extDir, name))]));
+    summary.extension_sha256 = createHash('sha256').update(JSON.stringify(extArtifacts)).digest('hex');
+    const expectedBuiltExtension = manifest.arm.parameters?.diagnostic_extension_sha256;
+    if (expectedBuiltExtension && summary.extension_sha256 !== expectedBuiltExtension) {
+      throw Error('Diagnostic extension disagrees with the frozen manifest hash');
+    }
 
     const profileSrcPath = manifest.bundle?.profile_path || join(ROOT, 'engine/config/profiles.example.toml');
     const baseToml = await readFile(profileSrcPath, 'utf8');
+    if (createHash('sha256').update(baseToml).digest('hex') !== manifest.bundle.profile_sha256) {
+      throw Error('Profile source disagrees with the frozen manifest hash');
+    }
     const tempToml = baseToml
       .replace(/allowed_origin = "[^"]*"/, `allowed_origin = "chrome-extension://${extId}"`)
       .replace(/cache_root = "[^"]*"/, `cache_root = ${JSON.stringify(CACHE_ROOT)}`);
     const tempTomlPath = join(outDir, 'profiles.toml');
     await writeFile(tempTomlPath, tempToml);
+    summary.effective_profile_sha256 = await hashFile(tempTomlPath);
+    summary.native_artifacts = [];
+    for (const rel of ['nemo-ane/libnemo_ane.dylib', 'speech-cpp/libspeech.4.dylib']) {
+      const path = join(CACHE_ROOT, rel);
+      if (existsSync(path)) summary.native_artifacts.push({ path, sha256: await hashFile(path) });
+    }
+    if (manifest.roles?.asr_primary === 'nemo-baseline' && summary.native_artifacts[0]?.sha256 !== manifest.bundle.native_sha256) {
+      throw Error('Native ANE library disagrees with the frozen manifest hash');
+    }
 
     const tokenFile = join(scratchDir, 'private.token');
     const modelTrace = join(outDir, 'model.jsonl');
     await writeFile(modelTrace, '');
+    try {
+      await fetch('http://127.0.0.1:18765/v1/health');
+      throw Error('Port 18765 already has a service. The harness requires its own instance.');
+    } catch (error) {
+      if (error.cause?.code !== 'ECONNREFUSED') throw error;
+    }
 
     service = spawn(PYTHON_BIN, ['-m', 'subtitle_service.cli', '--config', tempTomlPath], {
       cwd: ENGINE_ROOT,
@@ -420,16 +627,19 @@ try {
         HF_HOME: CACHE_ROOT,
         SUBTITLE_TOKEN_FILE: tokenFile,
         SUBTITLE_BENCH_TRACE: modelTrace,
+        HF_HUB_OFFLINE: '1',
+        PYTHONDONTWRITEBYTECODE: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const srvLog = createWriteStream(join(outDir, 'server.log'));
+    srvLog = createWriteStream(join(outDir, 'server.log'));
     service.stdout.pipe(srvLog, { end: false });
     service.stderr.pipe(srvLog, { end: false });
 
     await until(async () => {
+      if (service.exitCode !== null) throw Error(`Local ASR/MT service exited ${service.exitCode}; see server.log`);
       try {
-        const r = await fetch('http://127.0.0.1:18765/v1/health');
+        const r = await fetch('http://127.0.0.1:18765/v1/health', { signal: AbortSignal.timeout(1000) });
         return r.ok;
       } catch {
         return false;
@@ -449,7 +659,7 @@ try {
     if (!okProfile) throw Error(`${PROFILE_ID} not available in /v1/profiles`);
   }
 
-  const sampler = startProcSampler(service?.pid ?? null, chrome.pid);
+  sampler = startProcSampler(service?.pid ?? null, chrome.pid);
 
   const tab = await openTab(`${baseUrl}/`);
   await cdp('Target.activateTarget', { targetId: tab.targetId });
@@ -457,37 +667,51 @@ try {
   await until(() => evaluate(tab, 'document.querySelector("video")?.readyState >= 3'), 20000, 'video ready');
   await installStage8DomProbe(tab);
 
-  const t0 = Date.now();
-  await evaluate(tab, 'const v=document.querySelector("video"); v.currentTime=0; v.playbackRate=1.0; v.play()', true);
-
   if (!SUBTITLES_OFF && extId) {
     const { targetInfo } = await cdp('Target.getTargetInfo', { targetId: tab.targetId });
     extTarget = (await cdp('Target.getTargets', { filter: [{ type: 'tab' }, { exclude: true }] }))
       .targetInfos.find((t) => t.url === targetInfo.url);
+    if (!extTarget) throw Error('CDP did not return the video tab target');
     await cdp('Extensions.triggerAction', { id: extId, targetId: extTarget.targetId });
-    await sleep(1000);
-    await ensureOffscreenRuntimeEnabled(extId);
+    await until(() => ensureOffscreenRuntimeEnabled(extId), 10000, 'offscreen Network telemetry');
+    await until(() => evaluate(tab, '!!document.querySelector("[data-local-video-subtitle]")'), 10000, 'audio capture activation');
   }
 
+  const t0 = Date.now();
+  const mediaStartS = await evaluate(tab, 'document.querySelector("video").currentTime');
+  const playbackMemory = systemMemory();
+  if (playbackMemory.memory_pressure !== 1 || playbackMemory.swap_used_mib === null) {
+    throw Error('Memory pressure changed before playback or swap is unavailable');
+  }
+  if (!sampler.resourceStatus().resource_abort) {
+    await evaluate(tab, 'const v=document.querySelector("video"); v.playbackRate=1.0; v.play()', true);
+  }
   let lastProgressT = -1;
   let stallTicks = 0;
   const maxWallMs = MAX_PLAY_S > 0 ? (MAX_PLAY_S + 30) * 1000 : 52 * 60 * 1000;
+  let drain = null;
   while (Date.now() - t0 < maxWallMs) {
+    if (sampler.resourceStatus().resource_abort) {
+      await evaluate(tab, 'document.querySelector("video").pause()');
+      break;
+    }
     await sleep(1000);
     const st = await evaluate(tab, `(() => {
       const v = document.querySelector('video');
       const q = v.getVideoPlaybackQuality();
       return { ct: v.currentTime, ended: v.ended, tf: q.totalVideoFrames, df: q.droppedVideoFrames };
     })()`);
-    if (MAX_PLAY_S > 0 && st.ct >= MAX_PLAY_S) {
-      const { data } = await cdp('Page.captureScreenshot', { format: 'png' }, tab.sessionId);
-      await writeFile(join(outDir, 'shot_end.png'), Buffer.from(data, 'base64'));
-      await evaluate(tab, 'document.querySelector("video").pause()');
-      await sleep(3000);
-      break;
-    }
     if (st.ended) {
-      await sleep(4000);
+      if (!SUBTITLES_OFF) {
+        const drained = await until(() => {
+          if (sampler.resourceStatus().resource_abort) return 'resource_abort';
+          const hasSocket = [...sockets.values()].some((socket) => socket.sessionId && socket.pcms > 0);
+          if (hasSocket && [...sockets.values()].every((socket) => socket.closed)) return 'socket_closed';
+          return false;
+        }, 12000, 'websocket drain').catch(() => 'drain_timeout');
+        drain = drained;
+        await sleep(200);
+      }
       break;
     }
     if (st.ct <= lastProgressT + 0.05) {
@@ -505,10 +729,16 @@ try {
     return {
       current_time: Number(v.currentTime.toFixed(2)),
       ended: v.ended,
+      duration_actual_s: v.duration,
+      page_visible: !document.hidden,
       total_frames: q.totalVideoFrames,
       dropped_frames: q.droppedVideoFrames,
     };
   })()`);
+  const anchors = await evaluate(tab, 'window.__stage8Anchors');
+  for (const anchor of anchors) clockAnchorsStream.write(JSON.stringify(anchor) + '\n');
+  const { data } = await cdp('Page.captureScreenshot', { format: 'png' }, tab.sessionId);
+  await writeFile(join(outDir, 'shot_end.png'), Buffer.from(data, 'base64'));
   const samples = await sampler.stop();
   if (!SUBTITLES_OFF && extId && extTarget) {
     await cdp('Extensions.triggerAction', { id: extId, targetId: extTarget.targetId }).catch(() => {});
@@ -517,27 +747,42 @@ try {
 
   summary.result = {
     wall_seconds: +((Date.now() - t0) / 1000).toFixed(1),
+    media_start_s: mediaStartS,
+    playback_starting_memory: playbackMemory,
     ...endStats,
-    drop_rate_pct: endStats.total_frames > 0 ? +((endStats.dropped_frames / endStats.total_frames) * 100).toFixed(3) : 0,
+    drop_rate_pct: endStats.total_frames > 0 ? +((endStats.dropped_frames / endStats.total_frames) * 100).toFixed(3) : null,
     diag_counts: diagCounts,
     dom_kind_counts: domKindCounts,
     dom_event_counts: domEventCounts,
     srv_peak_rss_mib: Math.max(0, ...samples.map((s) => s.srv_rss_mib)),
     srv_peak_cpu_pct: Math.max(0, ...samples.map((s) => s.srv_cpu_pct)),
     chrome_peak_rss_mib: Math.max(0, ...samples.map((s) => s.chrome_rss_mib)),
+    ...sampler.resourceStatus(),
+    lifecycle: SUBTITLES_OFF ? null : summarizeLifecycle(),
+    drain_outcome: drain,
+    clock_anchors: anchors.length,
   };
   await writeFile(join(outDir, 'chrome_run_summary.json'), JSON.stringify(summary, null, 2) + '\n');
   console.log('STAGE8_CHROME_DONE', JSON.stringify(summary));
+  if (summary.result.resource_abort || !endStats.ended || (MAX_PLAY_S > 0 && endStats.current_time < MAX_PLAY_S - 0.1)) {
+    process.exitCode = 2;
+  }
+} catch (error) {
+  await writeFile(join(outDir, 'chrome_run_failure.json'), JSON.stringify({
+    ...summary, ...sampler?.resourceStatus(), error: String(error),
+  }, null, 2) + '\n');
+  throw error;
 } finally {
+  await sampler?.stop();
+  const serviceClosed = service?.exitCode === null ? once(service, 'close') : Promise.resolve();
   if (service?.exitCode === null) service.kill('SIGTERM');
-  await cdp('Browser.close').catch(() => undefined);
+  await cdp('Browser.close', {}, undefined, 2000).catch(() => undefined);
   chrome.kill();
   site.closeAllConnections();
   site.close();
-  cdpDiagStream.end();
-  domEventsStream.end();
-  clockAnchorsStream.end();
-  procSamplesStream.end();
-  await sleep(500);
+  await Promise.race([serviceClosed, sleep(3000)]);
+  const streams = [cdpDiagStream, domEventsStream, clockAnchorsStream, procSamplesStream,
+    lifecycleStream, capturedPcmStream, srvLog].filter(Boolean);
+  await Promise.all(streams.map((stream) => { stream.end(); return once(stream, 'finish'); }));
   await rm(scratchDir, { recursive: true, force: true });
 }

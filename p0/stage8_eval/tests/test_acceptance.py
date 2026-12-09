@@ -80,6 +80,64 @@ def test_passing_report_gets_pass():
     assert out["stability_verdict"] == "PASS"
 
 
+def test_short_playback_requires_all_real_inputs_and_fixed_denominator():
+    def _mk() -> dict:
+        r = _passing_report()
+        r["expected_eligible_units"] = 26
+        r["holdout"] = None
+        for role, run in r["roles"].items():
+            run.update(playback_media_sha256="same-remux", media_start_s=0, duration_actual_s=120.02, ended=True,
+                       page_visible=True, drain_outcome="socket_closed", swap_growth_mib=0.0, resource_abort=False)
+            if role != "subtitles_off":
+                run["structural_dom"] = {
+                    "status": "MEASURED", "structural_visible_n": 22, "eligible_n": 26,
+                    "all_unit_audio_spans_captured": True,
+                }
+                run["lifecycle"] = dict(
+                    r["roles"]["candidate"]["lifecycle"], drain_finished=True,
+                    duplicate_cue_terminals=0, protocol_decode_errors=0, backend_errors=0,
+                )
+        return r
+
+    rep = _mk()
+    out = evaluate_gates(rep, THRESHOLDS)
+    assert out["short_playback_acceptance"]["status"] == "PASS"
+    assert out["verdict"] == "BLOCKED"
+
+    # Missing resource telemetry on deployed must block short_playback_acceptance
+    rep_missing_res = _mk()
+    rep_missing_res["roles"]["deployed"]["swap_growth_mib"] = None
+    out_missing_res = evaluate_gates(rep_missing_res, THRESHOLDS)
+    assert out_missing_res["short_playback_acceptance"]["status"] == "BLOCKED"
+    assert "MISSING_RESOURCE_TELEMETRY_DEPLOYED" in out_missing_res["short_playback_acceptance"]["reasons"]
+
+    # Resource abort or swap breach on subtitles_off must FAIL short_playback_acceptance
+    rep_sub_abort = _mk()
+    rep_sub_abort["roles"]["subtitles_off"]["resource_abort"] = True
+    out_sub_abort = evaluate_gates(rep_sub_abort, THRESHOLDS)
+    assert out_sub_abort["short_playback_acceptance"]["status"] == "FAIL"
+    assert "RESOURCE_LIMIT_EXCEEDED_SUBTITLES_OFF" in out_sub_abort["short_playback_acceptance"]["reasons"]
+
+    rep_sub_swap = _mk()
+    rep_sub_swap["roles"]["subtitles_off"]["swap_growth_mib"] = 300.0
+    out_sub_swap = evaluate_gates(rep_sub_swap, THRESHOLDS)
+    assert out_sub_swap["short_playback_acceptance"]["status"] == "FAIL"
+    assert "RESOURCE_LIMIT_EXCEEDED_SUBTITLES_OFF" in out_sub_swap["short_playback_acceptance"]["reasons"]
+
+    rep["roles"]["candidate"]["structural_dom"]["eligible_n"] = 25
+    out = evaluate_gates(rep, THRESHOLDS)
+    assert out["short_playback_acceptance"]["status"] == "BLOCKED"
+
+    rep["roles"]["candidate"]["lifecycle"]["drain_finished"] = False
+    out = evaluate_gates(rep, THRESHOLDS)
+    assert out["short_playback_acceptance"]["status"] == "FAIL"
+    assert "WEBSOCKET_DRAIN_FAILED_CANDIDATE" in out["short_playback_acceptance"]["reasons"]
+
+    rep["roles"]["subtitles_off"]["playback_media_sha256"] = "different-remux"
+    out = evaluate_gates(rep, THRESHOLDS)
+    assert out["short_playback_acceptance"]["status"] == "FAIL"
+
+
 def test_missing_latency_is_infinite():
     rep = _passing_report()
     rep["roles"]["candidate"]["dom_latency"]["unit_end_to_final_dom_p95_ms"] = None
