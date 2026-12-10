@@ -1,7 +1,9 @@
-# Optional M1 Pro heterogeneous profile: run scripts/setup_speech_cpp_nemo.sh first
+# Optional M1 Pro heterogeneous profiles: run scripts/setup_speech_cpp_nemo.sh first
 # (and optionally scripts/setup_nemo_ane.sh to enable ANE acceleration; falls back
 # automatically to speech.cpp MTL0 GPU if ANE assets are absent), then enable
-# [profiles.m1-pro-nemo] and set default_profile_id = "m1-pro-nemo" in profiles.toml.
+# [profiles.m1-pro-nemo-hymt3] and set default_profile_id = "m1-pro-nemo-hymt3"
+# in profiles.toml (recommended M1 Pro low-latency default; [profiles.m1-pro-nemo]
+# remains available for Qwen3-4B).
 schema_version = 1
 default_profile_id = "reazon-hy"
 cache_root = "../../.model-cache"
@@ -69,4 +71,26 @@ pad_ms = 500
 [profiles.m1-pro-nemo.mt]
 type = "qwen3_mt_mlx"
 model_revision = "50d427756c6b1b2fe0c0a10f67fbda1fc8e82c1b"
+context_turns = 4
+
+[profiles.m1-pro-nemo-hymt3]
+label = "NeMo-v2(ANE) + Hy-MT3(GPU) · 低延迟"
+type = "local_pipeline"
+enabled = false
+
+[profiles.m1-pro-nemo-hymt3.asr]
+type = "speech_cpp_nemo"
+model_file = "reazonspeech-nemo-619M-v2-Q8_0.gguf"
+threads = 6
+decoding = "hybrid"
+device = "ane"
+draft_interval_s = 1.2
+vad_pause_ms = 180
+max_segment_s = 2.8
+overlap_ms = 350
+pad_ms = 500
+
+[profiles.m1-pro-nemo-hymt3.mt]
+type = "hy_mt3_mlx"
+model_revision = "9ea878388559a65f3750c8635ff489ad1d916029"
 context_turns = 4

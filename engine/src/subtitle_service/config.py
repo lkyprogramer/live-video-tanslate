@@ -46,7 +46,7 @@ class AsrConfig(StrictModel):
 
 
 class MtConfig(StrictModel):
-    type: Literal["hy_mt2_mlx", "qwen3_mt_mlx"]
+    type: Literal["hy_mt2_mlx", "qwen3_mt_mlx", "hy_mt3_mlx"]
     model_revision: Revision
     context_turns: int = Field(default=2, ge=0, le=8)
 

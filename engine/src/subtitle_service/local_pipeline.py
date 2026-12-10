@@ -1024,6 +1024,9 @@ class _Qwen3Session:
 
 
 class Qwen3Translator:
+    REPETITION_PENALTY = 1.08
+    TURN_END_PREFIX = "<|im_end|>\n<|im_start|>user\n请翻译以下日语台词为简体中文：\n"
+    EXPECTED_EOS_IDS: frozenset[int] | None = None
     SYSTEM_PROMPT = (
         "你是专业日剧与影视字幕翻译，将日语口语台词译为自然流畅的简体中文。只输出中文译文，不要解释，不要输出思考过程。\n"
         "规则：\n"
@@ -1047,9 +1050,14 @@ class Qwen3Translator:
         self._generate_step = __import__("mlx_lm.generate", fromlist=["generate_step"]).generate_step
         self._trim_prompt_cache = trim_prompt_cache
         self._context_turns = context_turns
-        self.model, self.tokenizer = load(str(snapshot))
+        self.model, self.tokenizer = load(
+            str(snapshot),
+            tokenizer_config={"trust_remote_code": False},
+        )
         self.sampler = make_sampler(temp=0.0)
-        vocab_n = int(getattr(self.tokenizer, "vocab_size", 0) or len(self.tokenizer._tokenizer))
+        base_vocab = int(getattr(self.tokenizer, "vocab_size", 0) or 0)
+        tok_inner = getattr(self.tokenizer, "_tokenizer", None)
+        vocab_n = max(base_vocab, len(tok_inner)) if tok_inner is not None else base_vocab
         self._kana_token_ids = [
             tid for tid in range(vocab_n)
             if _KANA.search(self.tokenizer.decode([tid], skip_special_tokens=False))
@@ -1057,9 +1065,11 @@ class Qwen3Translator:
         self._kana_bias = None
         self.logits_processors = [
             self._make_kana_mask_processor(),
-            *make_logits_processors(repetition_penalty=1.08, repetition_context_size=32),
+            *make_logits_processors(repetition_penalty=self.REPETITION_PENALTY, repetition_context_size=32),
         ]
         self._eos_ids = set(self.tokenizer.eos_token_ids)
+        if self.EXPECTED_EOS_IDS is not None and not (self._eos_ids and self._eos_ids <= self.EXPECTED_EOS_IDS):
+            raise ValueError(f"Unexpected EOS token IDs: {self._eos_ids}")
 
         sentinel = "<<<SPLIT_HERE>>>"
         full_template = self.tokenizer.apply_chat_template(
@@ -1071,7 +1081,7 @@ class Qwen3Translator:
             tokenize=False,
         )
         prefix_str, self._suffix_tail = full_template.split(sentinel, 1)
-        self._next_turn_prefix = "<|im_end|>\n<|im_start|>user\n请翻译以下日语台词为简体中文：\n"
+        self._next_turn_prefix = self.TURN_END_PREFIX
         self._prefix_ids = self.tokenizer.encode(prefix_str, add_special_tokens=False)
         self._prefix_len = len(self._prefix_ids)
         self._prompt_cache = make_prompt_cache(self.model)
@@ -1610,6 +1620,19 @@ class Qwen3Translator:
         return "" if not out or _KANA.search(out) else out
 
 
+class HyMt3Translator(Qwen3Translator):
+    """Hy-MT3-1.8B-MLX translator reusing Qwen3Translator's kana mask and KV ledger contract."""
+
+    REPETITION_PENALTY = 1.05
+    TURN_END_PREFIX = "<｜hy_place▁holder▁no▁2｜><｜hy_User｜>请翻译以下日语台词为简体中文：\n"
+    EXPECTED_EOS_IDS = frozenset({120020})
+    SYSTEM_PROMPT = (
+        "你是专业日剧字幕翻译，将日语口语台词译为自然流畅的简体中文。只输出中文译文，不要解释。\n"
+        "规则：1. 严禁保留任何平假名或片假名；2. 忠实保留数字、分数（如「X分のY」译为「Y分之X」）、否定与授受关系；"
+        "3. 准确保留引号内的转述原意。"
+    )
+
+
 class HyTranslator:
     def __init__(self, snapshot):
         from whisperlivekit.translation_mlx_llm_mt import MlxLlmTranslation, MTX_MODEL_CONFIGS
@@ -1655,6 +1678,13 @@ class LocalBackend:
 
         if profile.mt.type == "qwen3_mt_mlx":
             self.mt_path = hub / "models--mlx-community--Qwen3-4B-Instruct-2507-4bit/snapshots" / profile.mt.model_revision
+            mt_files = (
+                self.mt_path / "config.json",
+                self.mt_path / "model.safetensors",
+                self.mt_path / "tokenizer.json",
+            )
+        elif profile.mt.type == "hy_mt3_mlx":
+            self.mt_path = hub / "models--Xylolabs--Hy-MT3-1.8B-MLX-8bit/snapshots" / profile.mt.model_revision
             mt_files = (
                 self.mt_path / "config.json",
                 self.mt_path / "model.safetensors",
@@ -1707,12 +1737,13 @@ class LocalBackend:
                 else:
                     self.recognizer = await loop.run_in_executor(
                         self.asr_pool, ReazonRecognizer, self.asr_path, self.vad_path, self.profile.asr)
-            if self.profile.mt.type == "qwen3_mt_mlx":
+            if self.profile.mt.type in ("qwen3_mt_mlx", "hy_mt3_mlx"):
                 ctx_turns = getattr(self.profile.mt, "context_turns", 2)
+                translator_cls = Qwen3Translator if self.profile.mt.type == "qwen3_mt_mlx" else HyMt3Translator
                 self.translator = await loop.run_in_executor(
                     self.mt_pool,
                     lambda: _call_with_cancel(
-                        Qwen3Translator, self.mt_path, cancel_event=None, context_turns=ctx_turns
+                        translator_cls, self.mt_path, cancel_event=None, context_turns=ctx_turns
                     ),
                 )
             else:

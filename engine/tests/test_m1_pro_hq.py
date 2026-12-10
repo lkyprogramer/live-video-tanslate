@@ -2316,3 +2316,311 @@ def test_nemo_ane_diag_abi_parity_merge_first_and_features():
         bridge.close()
 
 
+def test_hy_mt3_mlx_config_backend_and_lifecycle_contract(tmp_path, monkeypatch):
+    ex_copy = tmp_path / "profiles.example.toml"
+    ex_copy.write_text(
+        (ROOT / "engine/config/profiles.example.toml").read_text(encoding="utf-8").replace(
+            "chrome-extension://<extension-id>", "chrome-extension://" + "a" * 32,
+        ),
+        encoding="utf-8",
+    )
+    example = load_settings(ex_copy)
+    assert "m1-pro-nemo-hymt3" in example.profiles
+    hy_profile = example.profiles["m1-pro-nemo-hymt3"]
+    assert hy_profile.enabled is False
+    assert hy_profile.mt.type == "hy_mt3_mlx"
+    assert hy_profile.mt.context_turns == 4
+
+    cfg_path = tmp_path / "profiles_hy.toml"
+    cache = tmp_path / "cache"
+    cfg_path.write_text(
+        f"""
+schema_version = 1
+default_profile_id = "m1-pro-nemo-hymt3"
+cache_root = "{cache}"
+
+[server]
+port = 18765
+allowed_origin = "chrome-extension://{'a' * 32}"
+
+[profiles.m1-pro-nemo-hymt3]
+label = "Hy-MT3"
+type = "local_pipeline"
+enabled = true
+
+[profiles.m1-pro-nemo-hymt3.asr]
+type = "speech_cpp_nemo"
+model_file = "reazonspeech-nemo-619M-v2-Q8_0.gguf"
+threads = 4
+decoding = "hybrid"
+device = "ane"
+
+[profiles.m1-pro-nemo-hymt3.mt]
+type = "hy_mt3_mlx"
+model_revision = "{REV_B}"
+context_turns = 4
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    settings = load_settings(cfg_path)
+    backend = lp.LocalBackend(Path(settings.cache_root), settings.profiles["m1-pro-nemo-hymt3"])
+    assert len(backend.missing) == 6  # dylib, gguf, vad, config, safetensors, tokenizer.json
+
+    vad = cache / "reazonspeech-assets/silero_vad.onnx"
+    vad.parent.mkdir(parents=True, exist_ok=True)
+    vad.write_bytes(b"vad")
+    monkeypatch.setattr(lp, "VAD_SHA", hashlib.sha256(b"vad").hexdigest())
+    for p in (
+        cache / "speech-cpp/libspeech.dylib",
+        cache / "speech-cpp/reazonspeech-nemo-619M-v2-Q8_0.gguf",
+        cache / f"hub/models--Xylolabs--Hy-MT3-1.8B-MLX-8bit/snapshots/{REV_B}/config.json",
+        cache / f"hub/models--Xylolabs--Hy-MT3-1.8B-MLX-8bit/snapshots/{REV_B}/model.safetensors",
+        cache / f"hub/models--Xylolabs--Hy-MT3-1.8B-MLX-8bit/snapshots/{REV_B}/tokenizer.json",
+    ):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"{}")
+
+    ready = lp.LocalBackend(Path(settings.cache_root), settings.profiles["m1-pro-nemo-hymt3"])
+    assert ready.missing == []
+    assert ready.mt_path == cache / f"hub/models--Xylolabs--Hy-MT3-1.8B-MLX-8bit/snapshots/{REV_B}"
+
+    calls = []
+
+    class FakeSpeechAsr:
+        def __init__(self, dylib, model, vad_p, cfg):
+            calls.append(("asr", threading.get_ident()))
+
+        def new_vad(self):
+            return object()
+
+    class FakeHyMt3:
+        def __init__(self, snapshot, *, context_turns: int = 2):
+            calls.append(("mt", snapshot, context_turns, threading.get_ident()))
+
+    monkeypatch.setattr(lp, "SpeechCppNeMoRecognizer", FakeSpeechAsr)
+    monkeypatch.setattr(lp, "HyMt3Translator", FakeHyMt3)
+    asyncio.run(ready.warmup())
+    try:
+        mt_call = [c for c in calls if c[0] == "mt"]
+        assert len(mt_call) == 1
+        assert mt_call[0][1] == ready.mt_path and mt_call[0][2] == 4
+    finally:
+        asyncio.run(ready.aclose())
+
+
+def test_hy_mt3_translator_eos_kana_mask_kv_rollback_and_session_discard():
+    import mlx.core as mx
+    from subtitle_service.backend import Caption, CaptionDelta, CaptionDiscard
+
+    class FakeCacheEntry:
+        def __init__(self):
+            self.offset = 0
+
+    class FakeTok:
+        eos_token_ids = {120020}
+        vocab_size = 5
+        _id_to_text = {0: "的", 1: "好", 2: "あ", 3: "吗", 4: "。", 120020: "<|eos|>"}
+
+        def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=False):
+            parts = []
+            for m in messages:
+                if m["role"] == "system":
+                    parts.append(f"<bos>{m['content']}<sys>")
+                elif m["role"] == "user":
+                    parts.append(f"<usr>{m['content']}")
+                else:
+                    parts.append(f"<ast>{m['content']}<end>")
+            if add_generation_prompt:
+                parts.append("<ast>")
+            return "".join(parts)
+
+        def encode(self, text, add_special_tokens=False):
+            return [max(0, min(4, ord(c) % 5)) for c in text]
+
+        def decode(self, ids, skip_special_tokens=False):
+            return "".join(self._id_to_text.get(int(i), "") for i in ids)
+
+    tr = lp.HyMt3Translator.__new__(lp.HyMt3Translator)
+    tr._mx = mx
+    tr.model = object()
+    tr.tokenizer = FakeTok()
+    tr.sampler = object()
+    tr._eos_ids = {120020}
+    tr._kana_token_ids = [2]
+    tr._kana_bias = None
+    tr._context_turns = 4
+    tr._next_turn_prefix = lp.HyMt3Translator.TURN_END_PREFIX
+    tr._suffix_tail = "<ast>"
+    prefix_ids = tr.tokenizer.encode(f"<bos>{lp.HyMt3Translator.SYSTEM_PROMPT}<sys><usr>请翻译以下日语台词为简体中文：\n")
+    tr._prefix_ids = prefix_ids
+    tr._prefix_len = len(prefix_ids)
+    cache_entry = FakeCacheEntry()
+    cache_entry.offset = tr._prefix_len
+    tr._prompt_cache = [cache_entry]
+    tr._cache_tokens = list(prefix_ids)
+
+    def fake_trim(_cache, count):
+        cache_entry.offset = max(0, cache_entry.offset - int(count))
+
+    tr._trim_prompt_cache = fake_trim
+    ban = tr._make_kana_mask_processor()
+    masked = ban([], mx.zeros((1, 5), dtype=mx.float32))
+    assert float(masked[0, 2]) < -1e6 and float(masked[0, 1]) == 0.0
+    tr.logits_processors = [ban]
+
+    # Rolling EOS commit advances cache ledger cleanly, while length_limit rolls back KV and rejects delivery.
+    session = tr.new_session()
+    assert len(tr._cache_tokens) == tr._prefix_len
+
+    def step_eos(prompt_ids, model, prompt_cache=None, **kwargs):
+        cache_entry.offset += len(prompt_ids)
+        for tid in (1, 4, 120020):
+            cache_entry.offset += 1
+            yield mx.array(tid), None
+
+    tr._generate_step = step_eos
+    res_ok = tr.translate(session, "よし", max_tokens=16)
+    assert res_ok == "好。" and tr.last_translate_meta["stop_reason"] == "eos" and tr.last_translate_meta["valid"] is True
+    assert len(session.history) == 1
+    committed_tokens = list(tr._cache_tokens)
+
+    emitted = []
+    from types import SimpleNamespace
+    from concurrent.futures import ThreadPoolExecutor
+
+    class FakeLocalBackend:
+        uses_ane_asr = False
+        uses_gpu_scheduler = False
+        uses_speech_cpp_asr = False
+        profile = SimpleNamespace(asr=SimpleNamespace(max_segment_s=0.0, overlap_ms=350, draft_interval_s=0.0))
+        translator = tr
+        vad_pool = ThreadPoolExecutor(max_workers=1)
+        asr_pool = ThreadPoolExecutor(max_workers=1)
+        mt_pool = ThreadPoolExecutor(max_workers=1)
+
+    async def _emit(ev):
+        emitted.append(ev)
+
+    captured = {}
+
+    async def verify_session():
+        def step_limit(prompt_ids, model, prompt_cache=None, **kwargs):
+            cache_entry.offset += len(prompt_ids)
+            for _ in range(kwargs.get("max_tokens", 256)):
+                cache_entry.offset += 1
+                yield mx.array(1), None
+
+        tr._generate_step = step_limit
+        local_sess = lp.LocalSession(backend_fake, object(), session, _emit, None)
+        local_sess._enqueue_segment(lp.RecognizedSegment(segment_id=1, start_sample=0, end_sample=16000, text_ja="長い台詞"))
+        await local_sess.pending.put(None)
+        await local_sess.mt_task
+        captured["history_len"] = len(session.history)
+        captured["offset"] = cache_entry.offset
+        captured["cache_tokens"] = list(tr._cache_tokens)
+        await local_sess.aclose()
+
+    backend_fake = FakeLocalBackend()
+    try:
+        asyncio.run(verify_session())
+    finally:
+        backend_fake.vad_pool.shutdown(wait=True)
+        backend_fake.asr_pool.shutdown(wait=True)
+        backend_fake.mt_pool.shutdown(wait=True)
+
+    assert any(isinstance(e, CaptionDelta) and not isinstance(e, CaptionDiscard) for e in emitted)
+    assert any(isinstance(e, CaptionDiscard) and e.reason == "length_limit" for e in emitted)
+    assert not any(isinstance(e, Caption) for e in emitted)
+    assert tr.last_translate_meta["stop_reason"] == "length_limit" and tr.last_translate_meta["valid"] is False
+    # KV cache rolled back cleanly to pre-turn offset and history still preserves turn 1 only (before aclose reset)
+    assert captured["history_len"] == 1
+    assert captured["offset"] == tr.last_translate_meta["cache_offset_before"]
+    assert captured["offset"] == len(captured["cache_tokens"])
+    assert committed_tokens[: captured["offset"]] == captured["cache_tokens"]
+    assert len(session.history) == 0 and cache_entry.offset == tr._prefix_len
+
+    # Verify cancelled translation also rolls back KV cleanly and emits valid=False
+    cancel_ev = threading.Event()
+    pre_cancel_offset = cache_entry.offset
+    pre_cancel_tokens = list(tr._cache_tokens)
+
+    def step_cancel(prompt_ids, model, prompt_cache=None, **kwargs):
+        cache_entry.offset += len(prompt_ids)
+        cache_entry.offset += 1
+        yield mx.array(1), None
+        cancel_ev.set()
+        yield mx.array(3), None
+
+    tr._generate_step = step_cancel
+    out_cancel = tr.translate(session, "待って", cancel_event=cancel_ev, max_tokens=16)
+    assert out_cancel == ""
+    assert tr.last_translate_meta["stop_reason"] == "cancelled" and tr.last_translate_meta["valid"] is False
+    assert cache_entry.offset == pre_cancel_offset and tr._cache_tokens == pre_cancel_tokens
+
+
+def test_hy_mt3_translator_init_validates_eos_ids(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType
+    import mlx.core as mx
+
+    class StubCache:
+        def __init__(self):
+            self.offset = 0
+
+    class StubTok:
+        def __init__(self, eos_ids):
+            self.eos_token_ids = eos_ids
+            self.vocab_size = 4
+            self._id_to_text = {0: "的", 1: "好", 2: "あ", 3: "。", 120020: "<eos>"}
+
+        def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=False):
+            return f"<bos>{messages[0]['content']}<sys><usr>{messages[1]['content']}<ast>"
+
+        def encode(self, text, add_special_tokens=False):
+            return [1, 3]
+
+        def decode(self, ids, skip_special_tokens=False):
+            return "".join(self._id_to_text.get(int(i), "") for i in ids)
+
+    eos_holder = {"ids": {120020}}
+    mlx_lm = ModuleType("mlx_lm")
+    mlx_lm.generate = lambda *_a, **_kw: ""
+    mlx_lm.load = lambda *_a, **_kw: (object(), StubTok(eos_holder["ids"]))
+    mlx_lm_gen = ModuleType("mlx_lm.generate")
+
+    def fake_gen_step(prompt_ids, *_a, prompt_cache=None, **_kw):
+        if prompt_cache:
+            prompt_cache[0].offset += len(prompt_ids)
+        if _kw.get("max_tokens", 0) > 0:
+            if prompt_cache:
+                prompt_cache[0].offset += 1
+            yield mx.array(120020), None
+
+    mlx_lm_gen.generate_step = fake_gen_step
+    mlx_lm_cache = ModuleType("mlx_lm.models.cache")
+    mlx_lm_cache.make_prompt_cache = lambda _m: [StubCache()]
+    mlx_lm_cache.trim_prompt_cache = lambda c, n: setattr(c[0], "offset", max(0, c[0].offset - int(n)))
+    mlx_lm_sample = ModuleType("mlx_lm.sample_utils")
+    mlx_lm_sample.make_logits_processors = lambda **_kw: []
+    mlx_lm_sample.make_sampler = lambda **_kw: object()
+
+    monkeypatch.setitem(sys.modules, "mlx_lm", mlx_lm)
+    monkeypatch.setitem(sys.modules, "mlx_lm.generate", mlx_lm_gen)
+    monkeypatch.setitem(sys.modules, "mlx_lm.models", ModuleType("mlx_lm.models"))
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.cache", mlx_lm_cache)
+    monkeypatch.setitem(sys.modules, "mlx_lm.sample_utils", mlx_lm_sample)
+
+    tr = lp.HyMt3Translator(tmp_path, context_turns=4)
+    assert tr._eos_ids == {120020} and tr._kana_token_ids == [2]
+
+    eos_holder["ids"] = {151643}
+    with pytest.raises(ValueError, match="Unexpected EOS"):
+        lp.HyMt3Translator(tmp_path, context_turns=4)
+
+    eos_holder["ids"] = {120020, 151643}
+    with pytest.raises(ValueError, match="Unexpected EOS"):
+        lp.HyMt3Translator(tmp_path, context_turns=4)
+
+
+
