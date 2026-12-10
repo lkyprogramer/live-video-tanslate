@@ -2623,4 +2623,202 @@ def test_hy_mt3_translator_init_validates_eos_ids(tmp_path, monkeypatch):
         lp.HyMt3Translator(tmp_path, context_turns=4)
 
 
+def test_nemo_ane_w8a32_decoder_modes_and_midbeam_cancel():
+    import ctypes
+    import json
+
+    ane_dir = ROOT / ".model-cache/nemo-ane"
+    gguf_path = ROOT / ".model-cache/speech-cpp/reazonspeech-nemo-619M-v2-Q8_0.gguf"
+    if not lp.NeMoAneBridge.is_ready(ane_dir) or not gguf_path.is_file():
+        pytest.skip("local ANE assets not built")
+
+    bridge = lp.NeMoAneBridge(ane_dir, gguf_path)
+    try:
+        lib = bridge._lib
+        lib.nemo_ane_transcribe_diag.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            lp.NeMoAneBridge._CANCEL_CB,
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(lp._NemoAneToken),
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.nemo_ane_transcribe_diag.restype = ctypes.c_int
+
+        t = np.linspace(0.0, 2.4, int(2.4 * lp.RATE), endpoint=False, dtype=np.float32)
+        env = 0.5 * (1.0 - np.cos(2.0 * np.pi * 1.8 * t))
+        rng = np.random.default_rng(19)
+        pcm = np.ascontiguousarray(
+            (
+                env
+                * (
+                    0.05 * np.sin(2.0 * np.pi * 240.0 * t)
+                    + 0.03 * np.sin(2.0 * np.pi * 620.0 * t)
+                    + 0.02 * rng.standard_normal(t.size)
+                )
+            ).astype(np.float32)
+        )
+        pcm_ptr = pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        never_cancel = lp.NeMoAneBridge._CANCEL_CB(lambda _ud: 0)
+
+        for mode in (0, 1, 2):
+            prod_buf = ctypes.create_string_buffer(8192)
+            prod_toks = (lp._NemoAneToken * 512)()
+            prod_n = ctypes.c_int32(0)
+            tok_txt_buf = ctypes.create_string_buffer(8192)
+            rc_prod = lib.nemo_ane_transcribe(
+                bridge._handle,
+                pcm_ptr,
+                pcm.size,
+                5600,
+                mode,
+                never_cancel,
+                None,
+                prod_buf,
+                len(prod_buf),
+                prod_toks,
+                512,
+                ctypes.byref(prod_n),
+                tok_txt_buf,
+                len(tok_txt_buf),
+            )
+            diag_buf = ctypes.create_string_buffer(8192)
+            diag_toks = (lp._NemoAneToken * 512)()
+            diag_n = ctypes.c_int32(0)
+            triggered = ctypes.c_int32(0)
+            nbest_buf = ctypes.create_string_buffer(32768)
+            rc_diag = lib.nemo_ane_transcribe_diag(
+                bridge._handle,
+                pcm_ptr,
+                pcm.size,
+                5600,
+                mode,
+                never_cancel,
+                None,
+                diag_buf,
+                len(diag_buf),
+                diag_toks,
+                512,
+                ctypes.byref(diag_n),
+                ctypes.byref(triggered),
+                nbest_buf,
+                len(nbest_buf),
+            )
+            assert rc_prod == 0 and rc_diag == 0
+            assert diag_buf.value.decode("utf-8") == prod_buf.value.decode("utf-8")
+            assert [(diag_toks[i].token_id, diag_toks[i].frame) for i in range(diag_n.value)] == [
+                (prod_toks[i].token_id, prod_toks[i].frame) for i in range(prod_n.value)
+            ]
+
+        mode4_triggered = None
+        for mode in (3, 4):
+            diag_buf = ctypes.create_string_buffer(8192)
+            diag_toks = (lp._NemoAneToken * 512)()
+            diag_n = ctypes.c_int32(0)
+            triggered = ctypes.c_int32(0)
+            nbest_buf = ctypes.create_string_buffer(32768)
+            rc_diag = lib.nemo_ane_transcribe_diag(
+                bridge._handle,
+                pcm_ptr,
+                pcm.size,
+                5600,
+                mode,
+                never_cancel,
+                None,
+                diag_buf,
+                len(diag_buf),
+                diag_toks,
+                512,
+                ctypes.byref(diag_n),
+                ctypes.byref(triggered),
+                nbest_buf,
+                len(nbest_buf),
+            )
+            assert rc_diag == 0
+            nbest = json.loads(nbest_buf.value.decode("utf-8"))
+            if mode == 3:
+                assert triggered.value == 1 and isinstance(nbest, list) and len(nbest) >= 1
+            else:
+                mode4_triggered = int(triggered.value)
+                assert mode4_triggered == 1 and isinstance(nbest, list) and len(nbest) >= 1
+
+        calls = {"n": 0}
+
+        def cancel_after_8(_ud):
+            calls["n"] += 1
+            return 1 if calls["n"] >= 8 else 0
+
+        mid_cb = lp.NeMoAneBridge._CANCEL_CB(cancel_after_8)
+        stale_buf = ctypes.create_string_buffer(b"stale", 256)
+        stale_toks = (lp._NemoAneToken * 8)()
+        stale_n = ctypes.c_int32(5)
+        stale_trig = ctypes.c_int32(1)
+        stale_nbest = ctypes.create_string_buffer(b"stale", 256)
+        rc_mid = lib.nemo_ane_transcribe_diag(
+            bridge._handle,
+            pcm_ptr,
+            pcm.size,
+            5600,
+            1,
+            mid_cb,
+            None,
+            stale_buf,
+            len(stale_buf),
+            stale_toks,
+            8,
+            ctypes.byref(stale_n),
+            ctypes.byref(stale_trig),
+            stale_nbest,
+            len(stale_nbest),
+        )
+        assert rc_mid == 1
+        assert calls["n"] == 8
+        assert stale_buf.value == b""
+        assert stale_n.value == 0
+        assert stale_trig.value == 0
+        assert stale_nbest.value == b"[]"
+
+        calls_prod = {"n": 0}
+
+        def cancel_prod_8(_ud):
+            calls_prod["n"] += 1
+            return 1 if calls_prod["n"] >= 8 else 0
+
+        prod_mid_cb = lp.NeMoAneBridge._CANCEL_CB(cancel_prod_8)
+        stale_prod_buf = ctypes.create_string_buffer(b"stale", 256)
+        stale_prod_n = ctypes.c_int32(5)
+        tok_txt_buf = ctypes.create_string_buffer(256)
+        rc_prod_mid = lib.nemo_ane_transcribe(
+            bridge._handle,
+            pcm_ptr,
+            pcm.size,
+            5600,
+            1,
+            prod_mid_cb,
+            None,
+            stale_prod_buf,
+            len(stale_prod_buf),
+            stale_toks,
+            8,
+            ctypes.byref(stale_prod_n),
+            tok_txt_buf,
+            len(tok_txt_buf),
+        )
+        assert rc_prod_mid == 1
+        assert calls_prod["n"] == 8
+        assert stale_prod_buf.value == b""
+        assert stale_prod_n.value == 0
+    finally:
+        bridge.close()
+
+
 

@@ -10,6 +10,9 @@
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <sys/types.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -21,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -207,6 +211,15 @@ float fp16_to_f32(uint16_t h) {
   return out;
 }
 
+struct Q8Mat {
+  int rows = 0;
+  int cols = 0;
+  bool is_q8 = false;
+  std::vector<int8_t> q8;
+  std::vector<float> scales;
+  std::vector<float> f32;
+};
+
 // ---------------------------------------------------------------------------
 // Minimal GGUF Reader for Frontend, Decoder & Tokenizer
 // ---------------------------------------------------------------------------
@@ -346,6 +359,7 @@ struct GgufReader {
     if (ti.ttype == 0) {
       f.read(reinterpret_cast<char*>(out.data()), ne * sizeof(float));
     } else if (ti.ttype == 8) {
+      if ((ne % 32) != 0) throw std::runtime_error("Invalid Q8_0 tensor element count for " + name);
       uint64_t nblk = ne / 32;
       std::vector<uint8_t> raw(nblk * 34);
       f.read(reinterpret_cast<char*>(raw.data()), raw.size());
@@ -363,6 +377,47 @@ struct GgufReader {
     }
     if (!f) throw std::runtime_error("Read failed for " + name);
     return out;
+  }
+
+  Q8Mat load_q8_mat(const std::string& name) {
+    auto it = tensors.find(name);
+    if (it == tensors.end()) throw std::runtime_error("Missing tensor: " + name);
+    const auto& ti = it->second;
+    if (ti.dims.size() != 2) throw std::runtime_error("Expected 2D tensor for " + name);
+    const uint64_t d0 = ti.dims[0];
+    const uint64_t d1 = ti.dims[1];
+    const uint64_t int_max = (uint64_t)std::numeric_limits<int>::max();
+    if (d0 == 0 || d1 == 0 || d0 > int_max || d1 > int_max) {
+      throw std::runtime_error("Invalid 2D tensor dims for " + name);
+    }
+    if (d1 > std::numeric_limits<uint64_t>::max() / d0) {
+      throw std::runtime_error("Tensor element count overflow for " + name);
+    }
+    Q8Mat m;
+    m.cols = (int)d0;
+    m.rows = (int)d1;
+    uint64_t ne = d0 * d1;
+    if (ti.ttype == 8 && (m.cols % 32) == 0 && (ne % 32) == 0) {
+      f.seekg(data_start + ti.off, std::ios::beg);
+      uint64_t nblk = ne / 32;
+      std::vector<uint8_t> raw(nblk * 34);
+      f.read(reinterpret_cast<char*>(raw.data()), raw.size());
+      if (!f) throw std::runtime_error("Read failed for " + name);
+      m.q8.resize(ne);
+      m.scales.resize(nblk);
+      for (uint64_t b = 0; b < nblk; ++b) {
+        const uint8_t* p = raw.data() + b * 34;
+        uint16_t d16;
+        std::memcpy(&d16, p, 2);
+        m.scales[b] = fp16_to_f32(d16);
+        std::memcpy(m.q8.data() + b * 32, p + 2, 32);
+      }
+      m.is_q8 = true;
+      return m;
+    }
+    m.f32 = load_f32(name);
+    m.is_q8 = false;
+    return m;
   }
 };
 
@@ -510,7 +565,7 @@ struct Detokenizer {
 };
 
 // ---------------------------------------------------------------------------
-// Accelerate AMX RNNT Decoder (greedy + ALSD beam=4)
+// Exact L2-Resident W8A32 NEON + Fallback Accelerate RNNT Decoder
 // ---------------------------------------------------------------------------
 struct RnntDecoder {
   int blank = 3000;
@@ -522,37 +577,236 @@ struct RnntDecoder {
   int outputs = 3001;
 
   std::vector<float> embed;                // [3001, 640]
-  std::vector<std::vector<float>> lstm_ih; // [2560, 640]
-  std::vector<std::vector<float>> lstm_hh; // [2560, 640]
+  std::vector<Q8Mat> lstm_ih;              // [2560, 640]
+  std::vector<Q8Mat> lstm_hh;              // [2560, 640]
   std::vector<std::vector<float>> lstm_b;  // [2560]
-  std::vector<float> joint_pred_w;         // [640, 640]
+  Q8Mat joint_pred_w;                      // [640, 640]
   std::vector<float> joint_pred_b;         // [640]
-  std::vector<float> joint_out_w;          // [3001, 640]
+  Q8Mat joint_out_w;                       // [3001, 640]
   std::vector<float> joint_out_b;          // [3001]
+
+  static inline float dot32_w8a32(const int8_t* __restrict__ wp, const float* __restrict__ xp) {
+#if defined(__ARM_NEON)
+    int8x16_t q0 = vld1q_s8(wp);
+    int8x16_t q1 = vld1q_s8(wp + 16);
+    int16x8_t q0l = vmovl_s8(vget_low_s8(q0));
+    int16x8_t q0h = vmovl_s8(vget_high_s8(q0));
+    int16x8_t q1l = vmovl_s8(vget_low_s8(q1));
+    int16x8_t q1h = vmovl_s8(vget_high_s8(q1));
+    float32x4_t s0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q0l))), vld1q_f32(xp));
+    float32x4_t s1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(q0l))), vld1q_f32(xp + 4));
+    float32x4_t s2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q0h))), vld1q_f32(xp + 8));
+    float32x4_t s3 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(q0h))), vld1q_f32(xp + 12));
+    s0 = vfmaq_f32(s0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(q1l))), vld1q_f32(xp + 16));
+    s1 = vfmaq_f32(s1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(q1l))), vld1q_f32(xp + 20));
+    s2 = vfmaq_f32(s2, vcvtq_f32_s32(vmovl_s16(vget_low_s16(q1h))), vld1q_f32(xp + 24));
+    s3 = vfmaq_f32(s3, vcvtq_f32_s32(vmovl_s16(vget_high_s16(q1h))), vld1q_f32(xp + 28));
+    return vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+#else
+    float sum = 0.0f;
+    for (int k = 0; k < 32; ++k) sum += (float)wp[k] * xp[k];
+    return sum;
+#endif
+  }
+
+  template <typename Fn>
+  static void dispatch_rows(int M, const Fn& fn) {
+    if (M <= 0) return;
+    const int nt = (M >= 512) ? 4 : 1;
+    if (nt == 1) {
+      fn(0, M);
+      return;
+    }
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_apply((size_t)nt, q, ^(size_t t) {
+      int r0 = (int)((t * (size_t)M) / (size_t)nt);
+      int r1 = (int)(((t + 1) * (size_t)M) / (size_t)nt);
+      fn(r0, r1);
+    });
+  }
+
+  static void matvec_q8_range(
+      const Q8Mat& W,
+      const float* __restrict__ bias,
+      const float* __restrict__ x,
+      float* __restrict__ y,
+      int r0,
+      int r1) {
+    if (r0 >= r1) return;
+    const int K = W.cols;
+    const int nblk = K / 32;
+    const int8_t* w_base = W.q8.data();
+    const float* s_base = W.scales.data();
+    for (int r = r0; r < r1; ++r) {
+      const int8_t* wr = w_base + (size_t)r * K;
+      const float* sr = s_base + (size_t)r * nblk;
+      float acc = bias[r];
+      for (int blk = 0; blk < nblk; ++blk) {
+        acc += sr[blk] * dot32_w8a32(wr + blk * 32, x + blk * 32);
+      }
+      y[r] = acc;
+    }
+  }
+
+  static void matvec_q8_fused2_range(
+      const Q8Mat& W1,
+      const Q8Mat& W2,
+      const float* __restrict__ bias,
+      const float* __restrict__ x1,
+      const float* __restrict__ x2,
+      float* __restrict__ y,
+      int r0,
+      int r1) {
+    if (r0 >= r1) return;
+    const int K = W1.cols;
+    const int nblk = K / 32;
+    const int8_t* w1_base = W1.q8.data();
+    const int8_t* w2_base = W2.q8.data();
+    const float* s1_base = W1.scales.data();
+    const float* s2_base = W2.scales.data();
+    for (int r = r0; r < r1; ++r) {
+      const int8_t* w1r = w1_base + (size_t)r * K;
+      const int8_t* w2r = w2_base + (size_t)r * K;
+      const float* s1r = s1_base + (size_t)r * nblk;
+      const float* s2r = s2_base + (size_t)r * nblk;
+      float acc = bias[r];
+      for (int blk = 0; blk < nblk; ++blk) {
+        acc += s1r[blk] * dot32_w8a32(w1r + blk * 32, x1 + blk * 32) +
+               s2r[blk] * dot32_w8a32(w2r + blk * 32, x2 + blk * 32);
+      }
+      y[r] = acc;
+    }
+  }
+
+  static void matmul_q8_batch_range(
+      const Q8Mat& W,
+      const float* __restrict__ bias,
+      const float* __restrict__ X,
+      int B,
+      float* __restrict__ Y,
+      int r0,
+      int r1) {
+    if (r0 >= r1 || B <= 0) return;
+    const int M = W.rows;
+    const int K = W.cols;
+    const int nblk = K / 32;
+    const int8_t* w_base = W.q8.data();
+    const float* s_base = W.scales.data();
+    for (int b0 = 0; b0 < B; b0 += 4) {
+      const int bc = std::min(4, B - b0);
+      if (bc == 1) {
+        matvec_q8_range(W, bias, X + (size_t)b0 * K, Y + (size_t)b0 * M, r0, r1);
+        continue;
+      }
+      for (int r = r0; r < r1; ++r) {
+        const int8_t* wr = w_base + (size_t)r * K;
+        const float* sr = s_base + (size_t)r * nblk;
+        float acc[4] = {bias[r], bias[r], bias[r], bias[r]};
+        for (int blk = 0; blk < nblk; ++blk) {
+          const int8_t* wp = wr + blk * 32;
+          const float sc = sr[blk];
+#if defined(__ARM_NEON)
+          int8x16_t q0 = vld1q_s8(wp);
+          int8x16_t q1 = vld1q_s8(wp + 16);
+          int16x8_t q0l = vmovl_s8(vget_low_s8(q0));
+          int16x8_t q0h = vmovl_s8(vget_high_s8(q0));
+          int16x8_t q1l = vmovl_s8(vget_low_s8(q1));
+          int16x8_t q1h = vmovl_s8(vget_high_s8(q1));
+          float32x4_t w0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q0l)));
+          float32x4_t w1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q0l)));
+          float32x4_t w2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q0h)));
+          float32x4_t w3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q0h)));
+          float32x4_t w4 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q1l)));
+          float32x4_t w5 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q1l)));
+          float32x4_t w6 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q1h)));
+          float32x4_t w7 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q1h)));
+          for (int j = 0; j < bc; ++j) {
+            const float* xp = X + (size_t)(b0 + j) * K + blk * 32;
+            float32x4_t s0 = vmulq_f32(w0, vld1q_f32(xp));
+            float32x4_t s1 = vmulq_f32(w1, vld1q_f32(xp + 4));
+            float32x4_t s2 = vmulq_f32(w2, vld1q_f32(xp + 8));
+            float32x4_t s3 = vmulq_f32(w3, vld1q_f32(xp + 12));
+            s0 = vfmaq_f32(s0, w4, vld1q_f32(xp + 16));
+            s1 = vfmaq_f32(s1, w5, vld1q_f32(xp + 20));
+            s2 = vfmaq_f32(s2, w6, vld1q_f32(xp + 24));
+            s3 = vfmaq_f32(s3, w7, vld1q_f32(xp + 28));
+            acc[j] += sc * vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+          }
+#else
+          for (int j = 0; j < bc; ++j) {
+            const float* xp = X + (size_t)(b0 + j) * K + blk * 32;
+            float d = 0.0f;
+            for (int k = 0; k < 32; ++k) d += (float)wp[k] * xp[k];
+            acc[j] += sc * d;
+          }
+#endif
+        }
+        for (int j = 0; j < bc; ++j) {
+          Y[(size_t)(b0 + j) * M + r] = acc[j];
+        }
+      }
+    }
+  }
 
   void init(GgufReader& r) {
     blank = r.blank_id;
-    beam = std::min(r.beam_size, blank);
     score_norm = r.score_norm;
     max_ratio = r.max_target_ratio;
     layers = r.pred_layers;
     std::vector<uint64_t> shp;
     embed = r.load_f32("pred.embed.weight", &shp);
-    hidden = (int)shp[1];
+    const uint64_t int_max = (uint64_t)std::numeric_limits<int>::max();
+    if (shp.size() != 2 || shp[0] == 0 || shp[1] == 0 || shp[0] > int_max || shp[1] > int_max) {
+      throw std::runtime_error("Unexpected pred.embed.weight shape in GGUF");
+    }
     outputs = (int)shp[0];
+    hidden = (int)shp[1];
+    if (blank < 0 || blank >= outputs || layers <= 0) {
+      throw std::runtime_error("Invalid decoder metadata in GGUF");
+    }
+    beam = std::min(r.beam_size, blank);
+    if (beam < 1) {
+      throw std::runtime_error("Invalid beam size in GGUF");
+    }
     lstm_ih.resize(layers);
     lstm_hh.resize(layers);
     lstm_b.resize(layers);
     for (int l = 0; l < layers; ++l) {
       std::string p = "pred.lstm." + std::to_string(l);
-      lstm_ih[l] = r.load_f32(p + ".ih.weight");
-      lstm_hh[l] = r.load_f32(p + ".hh.weight");
+      lstm_ih[l] = r.load_q8_mat(p + ".ih.weight");
+      lstm_hh[l] = r.load_q8_mat(p + ".hh.weight");
+      if (lstm_ih[l].rows != 4 * hidden || lstm_ih[l].cols != hidden ||
+          lstm_hh[l].rows != 4 * hidden || lstm_hh[l].cols != hidden) {
+        throw std::runtime_error("Unexpected LSTM weight shape in GGUF");
+      }
+      if (lstm_ih[l].is_q8 != lstm_hh[l].is_q8) {
+        if (lstm_ih[l].is_q8) {
+          lstm_ih[l].f32 = r.load_f32(p + ".ih.weight");
+          lstm_ih[l].q8.clear();
+          lstm_ih[l].scales.clear();
+          lstm_ih[l].is_q8 = false;
+        }
+        if (lstm_hh[l].is_q8) {
+          lstm_hh[l].f32 = r.load_f32(p + ".hh.weight");
+          lstm_hh[l].q8.clear();
+          lstm_hh[l].scales.clear();
+          lstm_hh[l].is_q8 = false;
+        }
+      }
       lstm_b[l] = r.load_f32(p + ".bias");
+      if ((int)lstm_b[l].size() != 4 * hidden) {
+        throw std::runtime_error("Unexpected LSTM bias length in GGUF");
+      }
     }
-    joint_pred_w = r.load_f32("joint.pred.weight");
+    joint_pred_w = r.load_q8_mat("joint.pred.weight");
     joint_pred_b = r.load_f32("joint.pred.bias");
-    joint_out_w = r.load_f32("joint.out.weight");
+    joint_out_w = r.load_q8_mat("joint.out.weight");
     joint_out_b = r.load_f32("joint.out.bias");
+    if (joint_pred_w.rows != hidden || joint_pred_w.cols != hidden ||
+        joint_out_w.rows != outputs || joint_out_w.cols != hidden ||
+        (int)joint_pred_b.size() != hidden || (int)joint_out_b.size() != outputs) {
+      throw std::runtime_error("Unexpected joint weight shape in GGUF");
+    }
   }
 
   struct PredCacheEntry {
@@ -581,9 +835,21 @@ struct RnntDecoder {
     }
     std::memcpy(scratch.x.data(), embed.data() + (size_t)label * H, (size_t)H * sizeof(float));
     for (int l = 0; l < layers; ++l) {
-      std::memcpy(scratch.gates.data(), lstm_b[l].data(), (size_t)4 * H * sizeof(float));
-      cblas_sgemv(CblasRowMajor, CblasNoTrans, 4 * H, H, 1.0f, lstm_ih[l].data(), H, scratch.x.data(), 1, 1.0f, scratch.gates.data(), 1);
-      cblas_sgemv(CblasRowMajor, CblasNoTrans, 4 * H, H, 1.0f, lstm_hh[l].data(), H, out.h.data() + l * H, 1, 1.0f, scratch.gates.data(), 1);
+      if (lstm_ih[l].is_q8 && lstm_hh[l].is_q8) {
+        const Q8Mat& w_ih = lstm_ih[l];
+        const Q8Mat& w_hh = lstm_hh[l];
+        const float* b_ptr = lstm_b[l].data();
+        const float* x_ptr = scratch.x.data();
+        const float* h_ptr = out.h.data() + l * H;
+        float* g_ptr = scratch.gates.data();
+        dispatch_rows(4 * H, [&](int r0, int r1) {
+          matvec_q8_fused2_range(w_ih, w_hh, b_ptr, x_ptr, h_ptr, g_ptr, r0, r1);
+        });
+      } else {
+        std::memcpy(scratch.gates.data(), lstm_b[l].data(), (size_t)4 * H * sizeof(float));
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, 4 * H, H, 1.0f, lstm_ih[l].f32.data(), H, scratch.x.data(), 1, 1.0f, scratch.gates.data(), 1);
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, 4 * H, H, 1.0f, lstm_hh[l].f32.data(), H, out.h.data() + l * H, 1, 1.0f, scratch.gates.data(), 1);
+      }
       float* hc = out.h.data() + l * H;
       float* cc = out.c.data() + l * H;
       for (int j = 0; j < H; ++j) {
@@ -596,8 +862,18 @@ struct RnntDecoder {
         scratch.x[j] = hc[j];
       }
     }
-    out.pred_proj = joint_pred_b;
-    cblas_sgemv(CblasRowMajor, CblasNoTrans, H, H, 1.0f, joint_pred_w.data(), H, scratch.x.data(), 1, 1.0f, out.pred_proj.data(), 1);
+    if (joint_pred_w.is_q8) {
+      out.pred_proj.resize(H);
+      const float* x_ptr = scratch.x.data();
+      const float* b_ptr = joint_pred_b.data();
+      float* p_ptr = out.pred_proj.data();
+      dispatch_rows(H, [&](int r0, int r1) {
+        matvec_q8_range(joint_pred_w, b_ptr, x_ptr, p_ptr, r0, r1);
+      });
+    } else {
+      out.pred_proj = joint_pred_b;
+      cblas_sgemv(CblasRowMajor, CblasNoTrans, H, H, 1.0f, joint_pred_w.f32.data(), H, scratch.x.data(), 1, 1.0f, out.pred_proj.data(), 1);
+    }
   }
 
   void joint_logits(
@@ -610,8 +886,46 @@ struct RnntDecoder {
       float v = enc_vec[j] + pred_proj[j];
       h_buf[j] = v > 0.0f ? v : 0.0f;
     }
-    std::memcpy(logits, joint_out_b.data(), (size_t)outputs * sizeof(float));
-    cblas_sgemv(CblasRowMajor, CblasNoTrans, outputs, H, 1.0f, joint_out_w.data(), H, h_buf.data(), 1, 1.0f, logits, 1);
+    if (joint_out_w.is_q8) {
+      const float* x_ptr = h_buf.data();
+      const float* b_ptr = joint_out_b.data();
+      dispatch_rows(outputs, [&](int r0, int r1) {
+        matvec_q8_range(joint_out_w, b_ptr, x_ptr, logits, r0, r1);
+      });
+    } else {
+      std::memcpy(logits, joint_out_b.data(), (size_t)outputs * sizeof(float));
+      cblas_sgemv(CblasRowMajor, CblasNoTrans, outputs, H, 1.0f, joint_out_w.f32.data(), H, h_buf.data(), 1, 1.0f, logits, 1);
+    }
+  }
+
+  void joint_logits_batch(
+      const float* z_batch,
+      int B,
+      float* logits_batch) const {
+    if (B <= 0) return;
+    const int H = hidden;
+    const int V = outputs;
+    if (joint_out_w.is_q8) {
+      const float* b_ptr = joint_out_b.data();
+      if (B == 1) {
+        dispatch_rows(V, [&](int r0, int r1) {
+          matvec_q8_range(joint_out_w, b_ptr, z_batch, logits_batch, r0, r1);
+        });
+      } else {
+        dispatch_rows(V, [&](int r0, int r1) {
+          matmul_q8_batch_range(joint_out_w, b_ptr, z_batch, B, logits_batch, r0, r1);
+        });
+      }
+      return;
+    }
+    for (int b = 0; b < B; ++b) {
+      float* dst = logits_batch + (size_t)b * V;
+      std::memcpy(dst, joint_out_b.data(), (size_t)V * sizeof(float));
+      cblas_sgemv(
+          CblasRowMajor, CblasNoTrans, V, H,
+          1.0f, joint_out_w.f32.data(), H, z_batch + (size_t)b * H, 1,
+          1.0f, dst, 1);
+    }
   }
 
   int decode_greedy(
@@ -694,7 +1008,13 @@ struct RnntDecoder {
     std::vector<std::shared_ptr<Hyp>> finished_pool;
     auto key_fn = [&](const Hyp& h) { return score_norm ? h.score / (double)h.labels.size() : h.score; };
 
-    std::vector<float> logits(outputs);
+    const size_t reserve_b = (size_t)std::max(1, beam);
+    std::vector<std::shared_ptr<const PredCacheEntry>> active_preds;
+    active_preds.reserve(reserve_b);
+    std::vector<float> joint_h_batch;
+    joint_h_batch.reserve(reserve_b * (size_t)hidden);
+    std::vector<float> logits_batch;
+    logits_batch.reserve(reserve_b * (size_t)outputs);
     std::vector<double> logp(outputs);
     std::vector<int> tokens(blank);
 
@@ -711,8 +1031,13 @@ struct RnntDecoder {
       }
       if (active.empty()) break;
 
-      std::vector<std::shared_ptr<Hyp>> expanded, finishing;
-      for (size_t j = 0; j < active.size(); ++j) {
+      const size_t B = active.size();
+      active_preds.clear();
+      joint_h_batch.resize(B * (size_t)hidden);
+      logits_batch.resize(B * (size_t)outputs);
+
+      for (size_t j = 0; j < B; ++j) {
+        if (cancel_cb && cancel_cb(user_data)) return 1;
         const Hyp& h = *active[j];
         auto it = cache.find(h.labels);
         std::shared_ptr<const PredCacheEntry> pred;
@@ -724,7 +1049,25 @@ struct RnntDecoder {
           cache[h.labels] = p;
           pred = std::move(p);
         }
-        joint_logits(enc_proj + (size_t)at[j] * hidden, pred->pred_proj.data(), logits.data(), scratch.joint_h);
+        const float* enc_vec = enc_proj + (size_t)at[j] * hidden;
+        const float* pred_vec = pred->pred_proj.data();
+        float* z_row = joint_h_batch.data() + j * (size_t)hidden;
+        for (int d = 0; d < hidden; ++d) {
+          float v = enc_vec[d] + pred_vec[d];
+          z_row[d] = v > 0.0f ? v : 0.0f;
+        }
+        active_preds.push_back(std::move(pred));
+      }
+
+      if (cancel_cb && cancel_cb(user_data)) return 1;
+      joint_logits_batch(joint_h_batch.data(), (int)B, logits_batch.data());
+
+      std::vector<std::shared_ptr<Hyp>> expanded, finishing;
+      for (size_t j = 0; j < B; ++j) {
+        if (cancel_cb && cancel_cb(user_data)) return 1;
+        const Hyp& h = *active[j];
+        const std::shared_ptr<const PredCacheEntry>& pred = active_preds[j];
+        const float* logits = logits_batch.data() + j * (size_t)outputs;
         double top = logits[0], sum = 0.0;
         for (int c = 1; c < outputs; ++c) top = std::max(top, (double)logits[c]);
         for (int c = 0; c < outputs; ++c) sum += std::exp((double)logits[c] - top);
@@ -1445,6 +1788,8 @@ int nemo_ane_transcribe(
   (void)out_token_texts;
   (void)out_token_texts_cap;
   if (!handle || !samples || n_samples <= 0 || !out_text || out_text_cap == 0) return -1;
+  out_text[0] = '\0';
+  if (out_n_tokens) *out_n_tokens = 0;
   auto* ctx = static_cast<NemoAneContext*>(handle);
   if (ctx->retired.load(std::memory_order_acquire)) return -2;
   if (cancel_cb && cancel_cb(user_data)) return 1;
