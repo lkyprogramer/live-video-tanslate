@@ -1,22 +1,23 @@
-# 实时日中字幕翻译：Stage 8 后续精简可执行优化方案（v3.0）
+# 实时日中字幕翻译：Stage 8 后续精简可执行优化方案（v3.1）
 
-**编制日期：2026-12-08**  
+**编制日期：2026-12-08（2026-12-10 补充修订）**  
 **适用项目：`lkyprogramer/live-video-tanslate` · Apple M1 Pro（10 核 CPU / 16 核 GPU / 32 GiB 内存，macOS 26.7.2）**  
-**定位**：作为日常执行的精简主方案，替代 [v2.0 联合方案](live_video_translate_tstt_cohere_integrated_plan_v2_2026-12-08.md)（v2 保留为 Cohere Core ML ABI 与 TSTT 算子数学参考手册）。
+**定位**：作为日常执行的精简主方案，替代 [v2.0 联合方案](live_video_translate_tstt_cohere_integrated_plan_v2_2026-12-08.md)（v2 保留为 Cohere Core ML ABI 与 TSTT 算子数学参考手册）；v3.1 补充纳入 OpenAI Realtime API 实测及三项外部原生推理项目（`antirez/cohere-asr.c`、`justrach/nanoattention`、`rjwittams/earshot`）的源码级评估与融合结论。
 
 ---
 
 ## 1. 相对 GPT v2.0 的核心调整
 
-v2.0 在 `AGENTS.md` 零假绿约束、Cohere Core ML 两套契约（FluidInference vs FluidVoice/Pipit）和对齐头边界上的技术判断扎实，但仅以 GitHub `bc6fbe7` 为基线，未纳入本机工作区进展、MT 主导瓶颈与已有流式 ASR 对照。v3.0 做以下 5 项纠偏：
+v2.0 在 `AGENTS.md` 零假绿约束、Cohere Core ML 两套契约（FluidInference vs FluidVoice/Pipit）和对齐头边界上的技术判断扎实，但仅以 GitHub `bc6fbe7` 为基线，未纳入本机工作区进展、MT 主导瓶颈、已有流式 ASR 对照及后续原生推理底座实测。v3.0/v3.1 做以下核心纠偏与补充：
 
-| 维度 | v2.0 原方案 | v3.0 调整后方案 | 调整依据 |
+| 维度 | v2.0 原方案 | v3.1 调整后方案 | 调整依据 |
 | :--- | :--- | :--- | :--- |
 | **源码基线** | 假设停留于 `bc6fbe7`，将 Batch 4B、units→DOM 与 `aggregate` CLI 延后到 E00/S6 | **以当前本机工作区为基线**：Batch 4B 诊断、units→DOM 对齐、`aggregate` CLI 及 Stage 8 Round 1 脚手架/权重已全部就位 | 避免重复造轮子，先收口已有成果再增量推进 |
 | **首轮对象** | E00（NeMo）与 C00+C01（Cohere）并列起跑，遗漏 MT 与 DeNA | **先执行已就绪的 Round 1（120s Chrome + DeNA Nemotron 3.5 + Hy-MT3-1.8B），再做 Cohere 2.0 极简首筛** | MT 占端到端延迟约 50%；DeNA 因果流式模型已在盘上，零等待即可与 NeMo/Cohere 同台比较 |
 | **E / C 支线顺序** | E 与 C 平行推进 | **ASR 与 MT 选型先行（Phase 0+1）→ 仅当 NeMo 留用时启动 E 支线（Phase 2）** | 若 DeNA 或 Cohere 替换 NeMo-v2，投入在 `nemo_ane.mm` 的 E00–E08 优化将 100% 报废 |
 | **E 支线内部排序** | E01（首层 gate 缓存）优先于 E02（beam joint GEMM） | **E02 先于 E01；E03–E09 全部移入条件附录池** | `decode_beam_ex` 仅在 miss 时调约 15–40 次 `pred_step`，但每轮 active frontier 调 ~200–350 次 `joint_logits` + `logsoftmax` + `partial_sort(3000)` |
-| **Cohere 首筛形态** | 先建 C00/C02/C04 完整框架（4 个新 runner/eval + 14 类产物 + 5 层 parity + C07 双模型） | **合并 C00/C01/C04 为单脚本轻量首筛（独立 venv）；移除 C07 出近期路线图** | 用同一 Dev60 + 22 条冻结事实 + 60–70s 音乐一天出结论；32 GiB 下双 ASR + MT + Chrome 共存复杂度和内存风险过高 |
+| **Cohere 首筛形态** | 先建 C00/C02/C04 完整框架（4 个新 runner/eval + 14 类产物 + 5 层 parity + C07 双模型） | **优先用 `cohere-asr.c` (`make metal`) 做 0-venv 极简首筛**；隔离 `.venv-cohere` 退为可选交叉校验；移除 C07 出近期路线图 | 本机已具备 `Apple clang` + Metal SDK，可直接用原始 BF16 权重测同一 Dev60 + 22 事实 + 60–70s 音乐，一天出结论且不建新 venv、不装 Zig |
+| **Cohere 生产备选（v3.1 新增）** | 仅考虑 MLX 全量或 FluidVoice 5s Core ML | **若 Phase 1 胜出，Phase 2 分支 A2 增加 `nanoattention/src/cohere`（Zig + Metal 3 Q8/Q5）与 FluidVoice Core ML（ANE）双路对比** | `nanoattention` 源码可控、Q8+Q5 仅 ~526 MB、支持 GPU FFT 与 batch-8 解码及不毁全文的 10ms 对齐；需实测其 Metal GPU 与 MLX MT 的双开争用对比 FluidVoice ANE 隔离 |
 
 ---
 
@@ -36,7 +37,18 @@ v2.0 在 `AGENTS.md` 零假绿约束、Cohere Core ML 两套契约（FluidInfere
   - `engine/.venv` 已安装 `mlx==0.32.4`、`mlx-lm==0.31.3`、`mlx-audio==0.6.7`（仅含 v1 `cohere_asr`，**无 `cohere_asr_v2`**）、`transformers==5.22.1`（`CohereAsrConfig` 仍为 v1：`max_position_embeddings=1024`, `hidden_act='relu'`, `num_key_value_heads=None`）、`sherpa-onnx==2.0.1`，**未安装 `coremltools`**。
   - 因此 **Cohere 2.0 必须使用独立隔离 venv**，严禁就地升级 `engine/.venv` 破坏已冻结的 `Qwen3 / Hy-MT3` 运行环境。
 - **本机已有补链与 Round 1 就绪产物**：
-  - 本地已有 [chrome_alignment.py](../p0/stage8_eval/chrome_alignment.py)、[aggregate.py](../p0/stage8_eval/aggregate.py)（含 `structural_dom` 与 CLI `main()`）、[acceptance.py](../p0/stage8_eval/acceptance.py)（含 `_eval_short_playback()`）、[run_chrome.mjs](../p0/stage8_eval/run_chrome.mjs) 改动，以及 Round 1 全套脚本与权重缓存（[stage8-2026-12-01 README](experiments/stage8-2026-12-01/README.md)）。
+  - 本地已有 [chrome_alignment.py](../p0/stage8_eval/chrome_alignment.py)、[aggregate.py](../p0/stage8_eval/aggregate.py)（含 `structural_dom` 与 CLI `main()`）、[acceptance.py](../p0/stage8_eval/acceptance.py)（含 `_eval_short_playback()`，含全 3 臂 `resource_abort` / `swap_growth_mib` 门禁）、[run_chrome.mjs](../p0/stage8_eval/run_chrome.mjs) 改动，以及 Round 1 全套脚本与权重缓存（[stage8-2026-12-01 README](experiments/stage8-2026-12-01/README.md)），并已收口同步至 `main`（`60b7301`）。
+- **OpenAI Realtime API 实测基线（2026-12-09 隔离沙盒脚本验证）**：
+  - **方案 B（`gpt-live-transcribe`，`$0.017/min`）**：GA 接口不支持 `server_vad`；Dev60 `per_unit CER 36.59% / concat 32.12%`（`dist=311`），劣于本地 `NeMo-v2 ANE hybrid`（`33.65% / 30.82%`, `dist=286`；paired `16/18/26`）且出现跨语种污染、剧名/数字错听、短句漏字与严重幻觉 → **明确淘汰**。
+  - **方案 A（`gpt-realtime-translate`，`$0.034/min`）**：`60–70s` 纯 BGM `0` 幻觉、`0` 假名/繁体泄漏，~`200 ms` 平滑流式译文，在寒暄短句、`30分の1`、`運んでもらえて`、`シャーペン` 上优于本地 `Qwen3-4B`；但数字（`52分`）、专名、术语词表不可控，无句末/turn-end 事件且强制下行 ~`375 kbps` 音频 → **仅保留为可选云端 Profile 备忘，不替代本地主线**。
+
+### 2.1 三项外部原生推理项目源码级评估结论（2026-12-10 补充）
+
+| 项目（已审阅提交） | 硬件与精度 | 与本项目融合定位 | 已证实优势 | 关键硬伤 / 阻塞项 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`antirez/cohere-asr.c`** (`eb75eec`) | Metal GPU / OpenBLAS；BF16 磁盘 → Metal FP16 (`Nano ~1.05 GiB` / `2B ~4.25 GiB`) | **Phase 1 零 venv 离线首筛引擎**（**不上生产**） | 本机 `clang` + Metal SDK `make metal` 开箱可编，零 Python/Zig 依赖；原始精度直接对标 Cohere 2.0 Nano/2B | `decode()` 每 token 同步 `waitUntilCompleted`；仅静态 `.a`；无取消/无 `stop_reason`（触及 `512` 上限会在触发 `emit()` 后返回 `NULL`）；`s->failed` 不可恢复；`timing.c` 对齐失败直接抹除全文 |
+| **`justrach/nanoattention`** (`9bf0e83`) | Apple7 安全 Metal 3；MT 仅支持 `lfm2/3`, `qwen3_5`, `qwen4_moe`；ASR `src/cohere/` 为 Q8（Nano dec 重包 `Q5-g32`，`~526 MB` / 2B `~2.40 GB`） | **MT：仅作参考（不兼容）**<br>**ASR：Phase 2 分支 A2 有力竞争底座** | `src/cohere/` 支持 GPU log-mel FFT、batch-8 间接 GPU 解码、Accelerate 并行 10ms `ja` 对齐（未对齐不毁全文） | **MT 侧**不支持 `qwen3`（`Qwen3-4B`）与 `hunyuan_v1_dense` + 8-bit（`Hy-MT3`），且 `kv_cartridge` 不解决 `context_turns=4` 滑窗左淘汰；**ASR 侧**本机缺 Zig `0.17.0+`、仅 `.a`、无 `stop_reason`/取消、需实测与 MLX MT 的 GPU 争用 |
+| **`rjwittams/earshot`** (`1fae563`) | 浏览器 WebGPU/WASM；Cohere 2.0 Q4 asym (`~286 MB` / `1.27 GB`) + Bergamot `intgemm8` WASM MT | **仅作未来“纯浏览器零后端降级模式”参考** | 自研 7 核 WGSL 批解码（`18ms → 1.5ms/tok`）、外部权重绕过 WASM heap、`align.ts` 完整无空格 `ja` BPE 对齐 | MV3 CSP 阻塞（CDN/`new Function`/Blob）；`live.ts` 纯能量 VAD 在日剧 BGM 下易粘连；缺 `ja` Q4 精度评测；Bergamot `ja→en→zh` 两跳质量远逊本地 MT；无 `stop_reason`/取消；WebGPU 同样争抢 GPU |
 
 ---
 
@@ -53,11 +65,11 @@ v2.0 在 `AGENTS.md` 零假绿约束、Cohere Core ML 两套契约（FluidInfere
 
 ```mermaid
 flowchart TD
-    P0["Phase 0: 收口工作区 + 执行已就绪 Stage 8 Round 1<br/>(120s Chrome 三臂 / DeNA Nemotron 3.5 / Hy-MT3-1.8B)"]
-    P1["Phase 1: 独立 venv 极简首筛 Cohere 2.0 Nano & 2B<br/>(同 Dev60 PCM + 22 冻结事实 + 60-70s 音乐, 1 个轻量脚本)"]
+    P0["Phase 0: 执行已就绪 Stage 8 Round 1<br/>(120s Chrome 三臂 / DeNA Nemotron 3.5 / Hy-MT3-1.8B)"]
+    P1["Phase 1: cohere-asr.c Metal 极简首筛 Cohere 2.0 Nano & 2B<br/>(同 Dev60 PCM + 22 冻结事实 + 60-70s 音乐, 0 新 venv)"]
     G{"横向决策闸门<br/>ASR 四方同表 + MT 两方同表"}
     BA1["Branch A1: DeNA Nemotron 3.5 胜出<br/>停止 Cohere 与 E 支线，接入 sherpa 因果流式 ASR"]
-    BA2["Branch A2: Cohere 2.0 Nano 明显胜出<br/>停止 E 支线；评估 FluidVoice 5s Core ML + 最小 Swift worker"]
+    BA2["Branch A2: Cohere 2.0 Nano 明显胜出<br/>停止 E 支线；同场对比 FluidVoice 5s ANE 与 nanoattention Metal 3"]
     BB["Branch B: 新 ASR 均未过门槛，保留 NeMo-v2<br/>仅做精简 E 支线: 先做 E02 joint SGEMM，视结果决定是否补 E01"]
     BM["MT 线并行决策<br/>Hy-MT3-1.8B 若过门禁，单独推进接入与真 Chrome 长跑验收"]
 
@@ -68,7 +80,7 @@ flowchart TD
     P0 --> BM
 ```
 
-### Phase 0：收口工作区 + 执行已就绪的 Stage 8 Round 1（0 新开发，约 0.5 天）
+### Phase 0：执行已就绪的 Stage 8 Round 1（0 新开发，最高优先级）
 
 1. **前置核查**：确认端口 `18765` 空闲、输出目录未残留半成品、macOS 内存压力为 `level == 1`（normal）：
    ```bash
@@ -116,22 +128,21 @@ flowchart TD
    PYTHONPATH=.:engine/src engine/.venv/bin/python -B -m p0.stage8_eval.run_round1_mt \
      summarize --out p0/evidence/stage8-round1-20261201/mt
    ```
-5. **收口**：将本机 Batch 4B + Round 1 改动在用户确认后收口为清晰基线，避免工作区长期保持大面积 dirty 状态。
 
 ---
 
-### Phase 1：Cohere Transcribe 2.0 Nano / 2B 极简隔离首筛（合并原 C00/C01/C04，约 0.5–1 天）
+### Phase 1：Cohere Transcribe 2.0 Nano / 2B 极简首筛（优先 `cohere-asr.c` 零 venv 验证，约 0.5 天）
 
 **目标**：用最小成本回答唯一问题——Cohere 2.0 Nano（450M）/ 2B 在同一日剧 Dev60 上是否显著强于 NeMo-v2 和 DeNA Nemotron 3.5，且不破坏弱语音与 BGM 鲁棒性？
 
-1. **隔离环境与锁定资产**：
-   - 新建独立 venv（如 `.venv-cohere`），安装支持 `cohere_asr_v2` 的新版 `mlx-audio` 与官方 `transformers`，**不改动 `engine/.venv`**。
-   - 锁定官方 revision 与 `trust_remote_code=False`（参考 v2 第 15.2 节：Nano `5c711e69110b7a9759876fe2e1ad4d831ab7bdc8`、2B `48365bd792a8542f8a833ee468c261106a9dc80d`），记录本地文件 SHA-256。
+1. **优先零污染执行路径（不改 `engine/.venv`、不急装 Zig）**：
+   - 在外部克隆目录 `$COHERE_ASR_C_DIR` 直接执行 `make metal` 编译原生 CLI（本机 `Apple clang` + Metal SDK 已验证兼容）。
+   - 锁定官方 BF16 revision 与 `trust_remote_code=False`（Nano `5c711e69110b7a9759876fe2e1ad4d831ab7bdc8`、2B `48365bd792a8542f8a833ee468c261106a9dc80d`）下载至独立缓存并记录 SHA-256。
+   - 若后续需与 PyTorch/MLX 做官方同模型 5 样本交叉比对，再按需单建独立 `.venv-cohere`（严禁就地修改 `engine/.venv`）。
 2. **复用同一输入与零假绿合同（不建重型平台）**：
-   - 编写单个轻量脚本（~150 行），直接复用 `ep01_dev60.pcm`、`ep01_dev60_units.jsonl`（N=850）、`asr_facts_frozen.json`（22 条关键事实）、`60–70s` 纯音乐探针及 [score.py](../p0/stage8_eval/score.py) 的 `score_asr` / `normalize_ja_v2`。
-   - 固定参数：`language="ja"`、`verbatim`、greedy 解码（核实参数实际被消费，不静默回退 `auto`）。
-   - 每条记录必须输出结构化字段：`status`（`success` / `legal_empty` / `length_limit` / `error`）、`stop_reason`、`eos_seen`、`gen_tokens`、`token_budget`、`compute_ms`（缺测填 `None`，禁止填 `0`）。
-   - 对 5 条典型样本抽检官方 `transformers` 与 MLX 输出文本一致性。
+   - 编写单个轻量评测包装脚本（不修改 `cohere-asr.c` 主逻辑，仅做单元切分与结构化收集），直接复用 `ep01_dev60.pcm`、`ep01_dev60_units.jsonl`（N=850）、`asr_facts_frozen.json`（22 条关键事实）、`60–70s` 纯音乐探针及 [score.py](../p0/stage8_eval/score.py) 的 `score_asr` / `normalize_ja_v2`。
+   - 固定参数：显式传 `-l ja --verbatim`、不启用 `--timestamps`（规避 `timing.c` 对齐失败时整句返回 `NULL` 掩盖纯转写上限）、单窗输入（`segment_sec=35` 避免 `quiet_cut` 误切）。
+   - 每条记录必须捕获完整结构化状态：`status`（`success` / `legal_empty` / `length_limit` / `error`）、`stop_reason`、`compute_ms`（缺测填 `None`，禁止填 `0`）；**若 stderr 出现 `512-token limit` 或进程返回非零，强制记为 `length_limit` / `error`，严禁按非空输出或静默为空放行**。
 3. **同表对比与首筛晋级门禁**：
    - 输出 `NeMo-v2 vs DeNA Nemotron 3.5 vs Cohere-Nano vs Cohere-2B` 四方汇总表 + 逐句错误转移矩阵（S/D/I 拆分，重点关注**弱语音/短应答删除 `D` 是否激增**与**60–70s 音乐误报**）。
    - **Pass 门槛（任一成立且无否决项）**：
@@ -144,10 +155,11 @@ flowchart TD
 ### Phase 2：按证据单向分叉（不做两头押注）
 
 - **分支 A1（DeNA Nemotron 3.5 胜出）**：
-  - 优先推进 `sherpa-onnx` 因果流式 ASR 集成（开发量最小、天然契合实时 64ms 推流），**终止 Cohere 在线迁移与 E 支线**。
+  - 优先推进 `sherpa-onnx` 因果流式 ASR 集成（开发量最小、天然契合实时 64ms 推流、零 GPU 争用），**终止 Cohere 在线迁移与 E 支线**。
 - **分支 A2（Cohere 2.0 Nano 明显胜出，显著优于 NeMo 与 DeNA）**：
-  - **停止 E 支线**。
-  - **跳过与 MT 抢 Metal GPU 的全量 MLX 长期方案**，直接评估 **FluidVoice-Labs 5s 短桶 Core ML bundle** + 最小常驻 Swift worker（利用本机已有的 `Swift 6.4.2` / `macOS 26.7.2`），实施前按 [v2 第 20.4 节](live_video_translate_tstt_cohere_integrated_plan_v2_2026-12-08.md#L1150-L1161) 必改 4 点：固定 `ja`、真实区分 EOS 与 budget、删除 `evenlySpaced` 假时间戳降级、禁止静默 `.cpuOnly` 回退。
+  - **停止 E 支线**，并**跳过不适合生产的 `cohere-asr.c`（每 token 同步阻塞 + 1.05 GiB FP16）与纯全量 MLX 长期方案**，对以下两条生产运行时做受控最小双开验证（以真实 `120s Chrome` + 胜出 MT 并行下的 `seg_end→ws` 与 `mt_p95` 裁决）：
+    - **路线 A2-1（ANE 隔离优先）：FluidVoice-Labs 5s 短桶 Core ML bundle + 最小常驻 Swift worker**：保持 ANE 物理隔离，实施前按 [v2 第 20.4 节](live_video_translate_tstt_cohere_integrated_plan_v2_2026-12-08.md#L1150-L1161) 必改 4 点：固定 `ja`、真实区分 EOS 与 budget、删除 `evenlySpaced` 假时间戳降级、禁止静默 `.cpuOnly` 回退。
+    - **路线 A2-2（全自控 Metal 3 + 10ms 对齐）：`$NANOATTENTION_DIR/src/cohere/`（Zig `0.17.0+`）**：利用 Q8+Q5（~526 MB）、GPU FFT、batch-8 间接解码与 Accelerate 并行 10ms `ja` 对齐；前置必改 4 点：为 `build.zig` 增加 `.dylib` 动态库导出（不依赖 Lean proofs）、在 `c_api.zig` 暴露真实 `eos_seen`/`stop_reason`、新增运行中原子取消检查点、并通过 120s 双开压测证明与 MLX MT 共享 Metal GPU 不拉爆 `mt_p95`。
   - 仅在跨切片去重确实成为问题时，按 v2 第 18 节（C03）启用 CTC+boundary 时间戳诊断。
 - **分支 B（新 ASR 均未过质量门槛，NeMo-v2 继续服役）**：
   - 仅启动精简版 E 支线：在 [nemo_ane.mm](../engine/native/nemo_ane.mm) 的 `decode_beam_ex` 实现 **E02（同轮 active frontier `joint` SGEMM，约 100 行 C++）**，先比 `B=1` 与实际 active 行批处理的 token/frame 100% parity 及 hybrid-triggered P50/P95（目标压低 `154.67 / 262.31 ms` 尾部）。
@@ -161,8 +173,8 @@ flowchart TD
 
 以下内容在无明确新证据前**不立项、不编码**：
 - **C07（双 ASR 选择性复核 R0/R1/R2）**：32 GiB M1 Pro 下双 ASR + MT + Chrome 内存与调度复杂度过高，按 `T6` 先例跳过。
-- **E03（greedy blank run 批处理）**：greedy 仅 `22.7 ms` P50 且存在推测作废。
-- **E05（joint W8A8）**：引入额外二次量化误差且需重做全质量回归。
-- **E06（CMVN 前 raw-mel 缓存）**：`2.8s` 短切片下 draft 复用率低，收益不足以覆盖 session/epoch 状态复杂度。
-- **E07 / E08 / E09**：Core ML 图已预融合投影与位置常量；自建线程池/WASM 后端收益不匹配。
+- **E03 / E05 / E06 / E07 / E08 / E09**：greedy 仅 `22.7 ms` P50；W8A8 引入二次量化误差；`2.8s` 短切片 raw-mel 缓存复用率低；Core ML 图已预融合；自建线程池/WASM 收益不匹配。
+- **`nanoattention/src/mega/` 移植作 MT 引擎**：不支持 `Qwen3` dense 与 `Hy-MT3`（`hunyuan_v1_dense` + 8-bit 加速 + tokenizer 不兼容），且 `kv_cartridge` 不支持 `context_turns=4` 滑窗左淘汰；仅借鉴其 Apple7 Metal 调优经验。
+- **`cohere-asr.c` 生产化改造与 `earshot` MV3 浏览器内推理 / Bergamot MT**：`cohere-asr.c` 仅服务 Phase 1 离线首筛；`earshot` 受限于 MV3 CSP、纯能量 VAD 抗 BGM 风险及 Bergamot `ja→en→zh` 翻译差距，暂不接入当前主线 Chrome 扩展，仅作未来零后端轻量降级模式的架构参考。
+- **OpenAI 方案 B（`gpt-live-transcribe`）**：Dev60 实测劣于本地 NeMo 且不可配 VAD，已淘汰。
 - **重型新评测框架**：不新建 `run_tstt_native.py`、`tstt_native_eval.py`、`run_cohere_screen.py`、`cohere_eval.py` 及 `asr-experiment-decision-v2` 14 文件平台；沿用现有 `p0/stage8_eval/` 模块做最小增量扩展。
