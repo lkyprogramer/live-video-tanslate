@@ -1,6 +1,6 @@
-# 实时日中字幕翻译：Stage 8 后续精简可执行优化方案（v3.1）
+# 实时日中字幕翻译：Stage 8 后续精简可执行优化方案（v3.2）
 
-**编制日期：2026-12-08（2026-12-10 补充修订）**  
+**编制日期：2026-12-08（2026-12-10 v3.1/v3.2 持续更新）**  
 **适用项目：`lkyprogramer/live-video-tanslate` · Apple M1 Pro（10 核 CPU / 16 核 GPU / 32 GiB 内存，macOS 26.7.2）**  
 **定位**：作为日常执行的精简主方案，替代 [v2.0 联合方案](live_video_translate_tstt_cohere_integrated_plan_v2_2026-12-08.md)（v2 保留为 Cohere Core ML ABI 与 TSTT 算子数学参考手册）；v3.1 补充纳入 OpenAI Realtime API 实测及三项外部原生推理项目（`antirez/cohere-asr.c`、`justrach/nanoattention`、`rjwittams/earshot`）的源码级评估与融合结论。
 
@@ -178,3 +178,38 @@ flowchart TD
 - **`cohere-asr.c` 生产化改造与 `earshot` MV3 浏览器内推理 / Bergamot MT**：`cohere-asr.c` 仅服务 Phase 1 离线首筛；`earshot` 受限于 MV3 CSP、纯能量 VAD 抗 BGM 风险及 Bergamot `ja→en→zh` 翻译差距，暂不接入当前主线 Chrome 扩展，仅作未来零后端轻量降级模式的架构参考。
 - **OpenAI 方案 B（`gpt-live-transcribe`）**：Dev60 实测劣于本地 NeMo 且不可配 VAD，已淘汰。
 - **重型新评测框架**：不新建 `run_tstt_native.py`、`tstt_native_eval.py`、`run_cohere_screen.py`、`cohere_eval.py` 及 `asr-experiment-decision-v2` 14 文件平台；沿用现有 `p0/stage8_eval/` 模块做最小增量扩展。
+
+---
+
+## 6. v3.2 执行收口与分叉裁决（2026-12-10）
+
+以下结论均在 `kern.memorystatus_vm_pressure_level == 1`、`swap_growth_mib == 0.0`、`resource_abort == false` 条件下串行实测得到：
+
+### 6.1 Phase 0：Stage 8 Round 1 实测结果
+- **0A（120s 真实 Chrome 三臂配对，`candidate = m1-pro-nemo` + `Qwen3-4B`）**：
+  - `ws_finals == dom_finals = 32/32`，`silent_final_drops = 0`，`shrink_flickers = 0`，`structural_dom = 26/26 (100%)`，`<= 2000ms` 达成率 `88.46%`（`23/26`），`unit_end→final_dom P50/P95 = 836.13 / 2097.38 ms`，`seg_end→ws P50/P95 = 653.42 / 976.37 ms`，`mt P50/P95 = 355.80 / 539.54 ms`，`srv_peak_rss = 2482.9 MiB`。
+  - `stability_verdict = PASS`（`G0/G1/G3 PASS`）；整体验收因 `HOLDOUT_MISSING`（及 `deployed` 历史 Stage 7 缺失对照）呈 `verdict = BLOCKED`。
+- **0B（Dev60 ASR 三方同台，`N=850`）**：
+  - `ReazonSpeech NeMo-v2 ANE hybrid`：`per_unit CER 33.65% / concat 30.82%`（`dist = 262`），`0/60` 空输出，`P50/P95 = 49.76 / 255.93 ms`（`60–70s` 纯音乐 `4/4` 有幻觉）。
+  - `DeNA Nemotron 3.5`：`per_unit CER 44.47% / concat 40.82%`（`+10.82 pp`，`7/60` 空输出，`P50/P95 = 403.27 / 686.27 ms`）；`NVIDIA Nemotron 3.5`：`per_unit CER 55.29% / concat 52.94%`（`+21.65 pp`，`17/60` 空输出，`P50/P95 = 307.12 / 512.76 ms`）→ **分支 A1（Nemotron 3.5 替代 NeMo-v2）终止**。
+- **0C（MT 双方对比，`N=26`）与受控消融**：
+  - `clean_jp`：`Hy-MT3-1.8B-MLX-8bit`（基线 `25/26 valid`，`1` 例 `cue 89` 假名泄漏，`P50/P95 = 354.00 / 472.15 ms`，峰值内存 `2201.78 MiB`，`chrF2 case_mean/concat = 12.48 / 13.10`）在质量、延迟与内存上全面优于 `Qwen3-4B`（`26/26 valid`，`785.05 / 958.83 ms`，`2736.92 MiB`，`chrF2 = 9.01 / 11.49`）。
+  - `live_asr_ja`：`Hy-MT3` `26/26 valid`，`kana = 0`，`P50/P95 = 366.90 / 566.99 ms`，`chrF2 = 14.54 / 17.47`（`Qwen3-4B` 为 `708.35 / 1197.87 ms`，`chrF2 = 12.48 / 15.53`）。
+  - 后续受控消融选定 **`H2_multiturn_kv`**（原生 `chat_template.jinja` + `-1e9` 假名 logit mask + 滚动 `mt_cache_contract` KV cache）：`clean_jp` 与 `live_asr_ja` 均 `26/26 valid`、`0` 假名泄漏（修复 `cue 89`）。
+
+### 6.2 Phase 1：`cohere-asr.c` Metal 零 venv 首筛裁决
+- **Dev60（`N=850`）+ 22 条冻结事实 + `60–70s` 纯音乐探针**：
+  - **`Cohere 2.0 Nano`**：`60/60 success`，`per_unit CER 36.35% / concat 36.00%`（较 NeMo-v2 `+2.71 pp` / `+23` 编辑），`P50/P95 = 51.82 / 80.92 ms`，`60–70s` 音乐 `0/4` 幻觉。
+  - **`Cohere 2.0 2B`**：`59 success / 1 legal_empty`（`ep01-c0038`），`per_unit CER 34.71% / concat 33.29%`（较 NeMo-v2 `+1.06 pp` / `+9` 编辑），`P50/P95 = 169.60 / 255.89 ms`，`60–70s` 音乐 `0/4` 幻觉，且在冻结事实 `ep01-c0003/0004/0010/0038` 退化。
+- **裁决**：Nano 与 2B 均未达到相对 NeMo-v2 降低 `>= 2.0 pp` 的晋级门槛 → **分支 A2（Cohere 在线迁移，含 FluidVoice ANE 与 `nanoattention/src/cohere`）终止；ASR 确定锁定为分支 B（`NeMo-v2 ANE`）**。
+
+### 6.3 MT 主线生产接入、真实 120s Chrome 配对验收与默认档切换
+- **工程接入（`hy_mt3_mlx` / `m1-pro-nemo-hymt3`）**：[config.py](../engine/src/subtitle_service/config.py)、[local_pipeline.py](../engine/src/subtitle_service/local_pipeline.py) 新增 `HyMt3Translator`（`-1e9` 全词表假名遮罩、`EXPECTED_EOS_IDS={120020}`、`repetition_penalty=1.05`、滚动 KV cache）与 [profiles.example.toml](../engine/config/profiles.example.toml) 模板，并通过独立只读对抗评审与全套 `121 passed` pytest 验证。
+- **120s 真实 Chrome 验收（`candidate_hymt3` vs `0A candidate`）**：
+  - `mt P50/P95`：`355.80 / 539.54 ms` → **`192.78 / 273.39 ms`**（`-45.8% / -49.3%`）
+  - `seg_end→ws P50/P95`：`653.42 / 976.37 ms` → **`439.86 / 766.92 ms`**（`-32.7% / -21.5%`）
+  - `structural_final_by_2000ms_rate`：`88.46% (23/26)` → **`100.0% (26/26)`**
+  - `unit_end→final_dom P50/P95`：`836.13 / 2097.38 ms` → **`631.26 / 1814.83 ms`**
+  - `srv_peak_rss`：`2482.9 MiB` → **`1370.0 MiB`**（`-1.11 GiB`）
+  - `ws_finals == dom_finals = 33/33`，`silent_final_drops = 0`，`shrink_flickers = 0`，`repairs = 0`，`kana_leaks = 0`。
+- **默认配置与后续主线**：本机运行配置 `engine/config/profiles.toml`（gitignored）已切换为默认 `m1-pro-nemo-hymt3`（仍需补齐未见剧集 holdout 与长跑 soak 以关闭 `G2/G4`）。当前主线工程转向分支 B：**E02**（[nemo_ane.mm](../engine/native/nemo_ane.mm) `decode_beam_ex` active-frontier 批量 `joint` SGEMM）→ 按内部阶段拆解实测决定是否继续 **E01** / `logsoftmax` → 未见剧集 holdout + 长跑 soak 终审。
