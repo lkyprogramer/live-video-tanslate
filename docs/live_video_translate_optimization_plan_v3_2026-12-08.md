@@ -213,3 +213,15 @@ flowchart TD
   - `srv_peak_rss`：`2482.9 MiB` → **`1370.0 MiB`**（`-1.11 GiB`）
   - `ws_finals == dom_finals = 33/33`，`silent_final_drops = 0`，`shrink_flickers = 0`，`repairs = 0`，`kana_leaks = 0`。
 - **默认配置与后续主线**：本机运行配置 `engine/config/profiles.toml`（gitignored）已切换为默认 `m1-pro-nemo-hymt3`（仍需补齐未见剧集 holdout 与长跑 soak 以关闭 `G2/G4`）。当前主线工程转向分支 B：**E02**（[nemo_ane.mm](../engine/native/nemo_ane.mm) `decode_beam_ex` active-frontier 批量 `joint` SGEMM）→ 按内部阶段拆解实测决定是否继续 **E01** / `logsoftmax` → 未见剧集 holdout + 长跑 soak 终审。
+
+### 6.4 分支 B：精确 W8A32 NEON + 融合 LSTM + 分块批量 Joint 实测收口
+- **负结果排障与根因定位**：
+  - 初版 FP32 `cblas_sgemm` E02 虽达到 100% parity，但在 `47/168` hybrid 触发子集无明显增益（`decode_ms P95 223.42 → 224.52 ms`），且 `mode=1`（全量 168 cues）退化 `+4.3% ~ +11.0%`（`VECLIB_MAXIMUM_THREADS=1/2/4` 排查确认非线程池干扰）。
+  - `decode_beam_ex` 内部分段拆解（`47/168` 触发子集，`4496` 轮 / `13387` active 行）：`pred_step` 占 **65.5%**（`4425.91 ms` / `5255` cache misses），`joint` 占 **30.8%**（`2080.92 ms`），`logsoftmax + topk + sort/merge` 合计仅 **3.7%**。原因在于 GGUF 解码矩阵原为 `Q8_0`（`~9.44 MB`），启动时解压成 `35.5 MB` FP32 后超出 M1 Pro 12 MiB L2 Cache。
+- **最终优化方案（[nemo_ane.mm](../engine/native/nemo_ane.mm)）**：
+  - 保留 `Q8_0` 解码矩阵为 L2 驻留 `int8 + float scale`（约 `10 MB`，零二次权重量化、激活维持 FP32 零激活量化，并保留非 Q8/非 32 对齐张量的 `load_f32` + `cblas_sgemv` 回退路径），实现 `dot32_w8a32`、单遍融合两矩阵 `matvec_q8_fused2_range`、`M >= 512` 4 线程 `dispatch_apply` 及支持任意 `B >= 1` 的 4-row 分块 `matmul_q8_batch_range`。
+- **Parity 与延迟实测（`baseline` vs 最终 `w8a32`，Dev60 + `window_0_600s_168cues` 双轮）**：
+  - **100% Exact Parity**：Dev60（`60/60`, modes `0/1/2/3`）与 `window168`（`168/168`, modes `0/2/1` × 双轮）`text`、`[(token_id, frame)]`、`beam_triggered`、`nbest` 结构完全一致（`max_raw_score_diff <= 1.3e-5`）。
+  - **`mode=2`（hybrid）`47/168` 触发子集 `decode_ms`**：Mean `131.63–138.83 → 55.48–56.49 ms`（`-57.9% ~ -59.3%`），P50 `126.31–133.58 → 53.43–55.92 ms`，P95 `197.35–221.61 → 83.37–91.08 ms`；全量 168 cues `total_ms`（含 ANE）P95 `186.64–198.75 → 93.90–95.19 ms`（`< 100 ms`）。
+  - **`mode=0`（greedy）全量 168 cues `decode_ms`**：Mean `14.06–14.72 → 8.64–10.08 ms`（`-28% ~ -41%`）。
+  - 已通过全套 `122 passed` pytest（新增 [test_m1_pro_hq.py](../engine/tests/test_m1_pro_hq.py) 真机多模式与中途取消测试）及独立只读对抗评审（0 Critical / 0 High，3 Medium 已修复并复验）。鉴于 ASR hybrid P95 已压至 `< 100 ms`，暂不推进微收益的 E01/`logsoftmax` 调优，下一步优先转向联合栈 120s Chrome 验证及 soak / holdout 验收。
