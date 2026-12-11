@@ -225,3 +225,24 @@ flowchart TD
   - **`mode=2`（hybrid）`47/168` 触发子集 `decode_ms`**：Mean `131.63–138.83 → 55.48–56.49 ms`（`-57.9% ~ -59.3%`），P50 `126.31–133.58 → 53.43–55.92 ms`，P95 `197.35–221.61 → 83.37–91.08 ms`；全量 168 cues `total_ms`（含 ANE）P95 `186.64–198.75 → 93.90–95.19 ms`（`< 100 ms`）。
   - **`mode=0`（greedy）全量 168 cues `decode_ms`**：Mean `14.06–14.72 → 8.64–10.08 ms`（`-28% ~ -41%`）。
   - 已通过全套 `122 passed` pytest（新增 [test_m1_pro_hq.py](../engine/tests/test_m1_pro_hq.py) 真机多模式与中途取消测试）及独立只读对抗评审（0 Critical / 0 High，3 Medium 已修复并复验）。鉴于 ASR hybrid P95 已压至 `< 100 ms`，暂不推进微收益的 E01/`logsoftmax` 调优，下一步优先转向联合栈 120s Chrome 验证及 soak / holdout 验收。
+
+### 6.5 合并栈 120s 真机 Chrome 配对验收（`W8A32 NeMo-v2 ANE + Hy-MT3`）
+- **运行身份与资源守卫**：代码基线 `HEAD = edec0c3`，`libnemo_ane.dylib` SHA-256 = `a9fc9a80b6ecd9edee19628e2e13015d93e601f4b31c178f3235d8f502cfdea3`；全程 `memory_pressure == 1`、`swap_growth_mib = 0.0`、`resource_abort = false`。
+- **三代 120s 真机 Chrome 横向对比**（对齐门限：`expected_eligible_units = 26`，无字幕对照 `subtitles_off` 掉帧率 `7.363%`）：
+
+| 指标 | 第 1 代 (`0A candidate`: FP32 NeMo + Qwen3-4B) | 第 2 代 (`candidate_hymt3`: FP32 NeMo + Hy-MT3) | 第 3 代合并栈 (`candidate_w8a32_hymt3`: W8A32 NeMo + Hy-MT3) |
+| :--- | ---: | ---: | ---: |
+| **ASR `asr_end total_ms` (P50 / P95 / Max)** | `52.10 / 175.72 / 235.80 ms` | `52.55 / 184.85 / 198.23 ms` | **`46.10 / 102.92 / 108.15 ms`** |
+| **ASR `asr_end decode_ms` (Mean / P95)** | `33.86 / 140.56 ms` | `32.22 / 140.92 ms` | **`18.43 / 68.26 ms`** |
+| **MT `mt_p50 / mt_p95`** | `355.80 / 539.54 ms` | `192.78 / 273.39 ms` | **`182.47 / 271.83 ms`** |
+| **端到端 `seg_end→ws` (P50 / P95)** | `653.42 / 976.37 ms` | `439.86 / 766.92 ms` | **`371.11 / 764.28 ms`** |
+| **DOM `unit_end→final_dom` (P50 / P95)** | `836.13 / 2097.38 ms` | `631.26 / 1814.83 ms` | `693.86` / **`1789.87 ms`** |
+| **`<= 2000ms` 单元上屏率** | `88.46% (23/26)` | `100.0% (26/26)` | **`100.0% (26/26)`** |
+| **生命周期（`ws==dom`, drops / flickers）** | `32/32`, `0 / 0` | `33/33`, `0 / 0` | **`32/32`, `0 / 0`**（`repairs=0, kana=0`） |
+| **视频掉帧率 / 服务峰值 CPU** | `4.418%` / `57.1%` | `5.613%` / `69.0%` | **`6.863%`** / **`68.6%`** |
+| **服务峰值 RSS** | `2482.9 MiB` | `1370.0 MiB` | `3035.5 MiB`（全程平稳 `3013.3→3035.5 MiB`，`+22.2 MiB`） |
+
+- **门禁与工程结论**：
+  - W8A32 4 线程 NEON 解码与 Metal GPU `Hy-MT3` 并行零争用、零掉帧回归，实播 `asr_end` P95 下降 `44.3%`（`184.85 → 102.92 ms`），端到端 `seg_end→ws` P50 压缩至 `371.11 ms`（相对第 1 代累计 `-43.2%`）。
+  - 本轮 `stability_verdict = PASS`（`G0/G1/G3 PASS`）；整体验收呈 `BLOCKED` 仅因缺少独立未见剧集（`G4: HOLDOUT_MISSING`）以及 Stage 7 `deployed` 臂缺少单元级 DOM 历史对照。
+  - **收口评估**：剩余端到端等待主要来自前端 VAD / 切分窗（而非仅占 `46ms + 182ms` 的推理计算），继续做算子微调（E01 / `logsoftmax`）边际收益极低；后续聚焦 **纯 BGM 幻觉抑制**、**EP01 `45m+10m` soak** 与 **未见剧集 holdout 闭环**，或直接日常使用。
