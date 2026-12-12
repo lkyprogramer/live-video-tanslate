@@ -1,0 +1,27 @@
+case,arm,input_ja,diagnostic_raw,stop_reason,valid,delivered,delta_count
+f1,current,人生の 30分の１でしかないじゃん｡,这不过人生的三分之一而已吧。,eos,True,这不过人生的三分之一而已吧。,2
+f1,input_variant,人生の 1/30でしかないじゃん｡,这不过人生的三分之一而已吧。,eos,True,这不过人生的三分之一而已吧。,2
+f2,current,残りは三分の二だよ。,剩下的就是三分之二哦。,eos,True,剩下的就是三分之二哦。,2
+f2,input_variant,残りは2/3だよ。,剩下的就是2/3了。,eos,True,剩下的就是2/3了。,2
+f3,current,全体の4分の1です。,是全体的四分之一。,eos,True,是全体的四分之一。,2
+f3,input_variant,全体の1/4です。,是全体的四分之一。,eos,True,是全体的四分之一。,2
+f4,current,予算の5分の2を使った。,用了预算的2/5。,eos,True,用了预算的2/5。,2
+f4,input_variant,予算の2/5を使った。,用了预算的2/5。,eos,True,用了预算的2/5。,2
+f5,current,成功率は100分の3だ。,成功率是100分之3。,eos,True,成功率是100分之3。,2
+f5,input_variant,成功率は3/100だ。,成功率是3/100。,eos,True,成功率是3/100。,2
+f6,current,12分の7です。,是12分之7。,eos,True,是12分之7。,2
+f6,input_variant,7/12です。,是7/12。,eos,True,是7/12。,2
+t1,current,会議はあと30分で始まる。,会议将在30分钟后开始。,eos,True,会议将在30分钟后开始。,2
+t1,input_variant,会議はあと30分で始まる。,会议将在30分钟后开始。,eos,True,会议将在30分钟后开始。,2
+t2,current,麻美、もう52分だけど大丈夫？,麻美，已经52分钟了，还行吗？,eos,True,麻美，已经52分钟了，还行吗？,4
+t2,input_variant,麻美、もう52分だけど大丈夫？,麻美，已经52分钟了，还行吗？,eos,True,麻美，已经52分钟了，还行吗？,4
+t3,current,あの人は5時2分に来る。,那个人会在5点2分到来。,eos,True,那个人会在5点2分到来。,3
+t3,input_variant,あの人は5時2分に来る。,那个人会在5点2分到来。,eos,True,那个人会在5点2分到来。,3
+g1,current,ポケベルだ,对讲机,eos,True,对讲机,1
+g1,input_variant,参考下面的翻译：ポケベル 翻译成 寻呼机\n待翻译文本：ポケベルだ,寻呼机,eos,True,寻呼机,1
+g2,current,例えば シャーペン１本買うのにも,比如，哪怕买一支铅笔也要,eos,True,比如，哪怕买一支铅笔也要,2
+g2,input_variant,参考下面的翻译：シャーペン 翻译成 自动铅笔\n待翻译文本：例えば シャーペン１本買うのにも,例如，买一支自动铅笔的时候也,eos,True,例如，买一支自动铅笔的时候也,3
+g3,current,この湯飲み、誰の？,这个茶杯，是谁的？,eos,True,这个茶杯，是谁的？,2
+g3,input_variant,参考下面的翻译：湯飲み 翻译成 茶杯\n待翻译文本：この湯飲み、誰の？,这个茶杯，是谁的？,eos,True,这个茶杯，是谁的？,2
+g4,current,ベルが鳴った。,铃响了。,eos,True,铃响了。,1
+g4,input_variant,ベルが鳴った。,铃响了。,eos,True,铃响了。,1
