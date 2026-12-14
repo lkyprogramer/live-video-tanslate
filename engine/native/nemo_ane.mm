@@ -122,6 +122,8 @@ inline double now_ms() {
   return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
 
+static constexpr double kHybridBeamMinNormScore = -0.75;
+
 bool is_non_speech_codepoint(uint32_t cp) {
   if (cp <= 0x20) return true;
   if ((cp >= 0x21 && cp <= 0x2F) || (cp >= 0x3A && cp <= 0x40) ||
@@ -1665,10 +1667,15 @@ int nemo_ane_transcribe_diag(
       if (audio_sec >= 1.5 && (double)g_chars < 3.0 * audio_sec) {
         beam_triggered = 1;
         std::vector<NemoAneToken> beam_toks;
-        int b_rc = ctx->decoder.decode_beam_ex(enc_proj.data(), valid_enc, cancel_cb, user_data, beam_toks, want_merge_first, nbest_ptr);
+        std::vector<RnntDecoder::NBestItem> local_nbest;
+        std::vector<RnntDecoder::NBestItem>* used_nbest = nbest_ptr ? nbest_ptr : &local_nbest;
+        int b_rc = ctx->decoder.decode_beam_ex(enc_proj.data(), valid_enc, cancel_cb, user_data, beam_toks, want_merge_first, used_nbest);
         if (b_rc == 1) return 1;
+        const double best_norm = used_nbest->empty()
+            ? -std::numeric_limits<double>::infinity()
+            : (*used_nbest)[0].norm_score;
         std::string txt_b = detok_vec(beam_toks);
-        if (count_speech_codepoints(txt_b) > g_chars) {
+        if (count_speech_codepoints(txt_b) > g_chars && best_norm >= kHybridBeamMinNormScore) {
           toks = std::move(beam_toks);
           txt = std::move(txt_b);
         }
@@ -1866,10 +1873,14 @@ int nemo_ane_transcribe(
       double audio_sec = (double)n_samples / 16000.0;
       if (audio_sec >= 1.5 && (double)g_chars < 3.0 * audio_sec) {
         std::vector<NemoAneToken> beam_toks;
-        int b_rc = ctx->decoder.decode_beam(enc_proj.data(), valid_enc, cancel_cb, user_data, beam_toks);
+        std::vector<RnntDecoder::NBestItem> beam_nbest;
+        int b_rc = ctx->decoder.decode_beam_ex(enc_proj.data(), valid_enc, cancel_cb, user_data, beam_toks, false, &beam_nbest);
         if (b_rc == 1) return 1;
+        const double best_norm = beam_nbest.empty()
+            ? -std::numeric_limits<double>::infinity()
+            : beam_nbest[0].norm_score;
         std::string txt_b = detok_vec(beam_toks);
-        if (count_speech_codepoints(txt_b) > g_chars) {
+        if (count_speech_codepoints(txt_b) > g_chars && best_norm >= kHybridBeamMinNormScore) {
           toks = std::move(beam_toks);
           txt = std::move(txt_b);
         }

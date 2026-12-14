@@ -189,8 +189,9 @@ def main() -> None:
     parser.add_argument("--units", required=True, type=Path)
     parser.add_argument("--ane-dir", required=True, type=Path)
     parser.add_argument("--reazon-gguf", required=True, type=Path)
-    parser.add_argument("--dena", required=True, type=Path)
+    parser.add_argument("--dena", type=Path, default=None)
     parser.add_argument("--nvidia", type=Path)
+    parser.add_argument("--vad-path", type=Path, default=None)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--threads", default=4, type=int)
     parser.add_argument("--tail-ms", default=800, type=int)
@@ -199,6 +200,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.threads < 1 or args.tail_ms < 0:
         parser.error("threads must be positive and tail-ms must be non-negative")
+    if args.replay is not None and args.dena is None:
+        parser.error("--replay currently requires --dena")
 
     units = [json.loads(line) for line in args.units.read_text(encoding="utf-8").splitlines() if line]
     pcm = np.fromfile(args.pcm, dtype="<i2").astype(np.float32) / 32768
@@ -214,10 +217,19 @@ def main() -> None:
                 raise ValueError(f"{name} window lies outside the PCM")
             intervals[name] = [begin, end]
 
-    candidate_dirs = {"dena_nemotron": args.dena}
+    candidate_dirs: dict[str, Path] = {}
+    if args.dena is not None:
+        candidate_dirs["dena_nemotron"] = args.dena
     if args.nvidia:
         candidate_dirs["nvidia_nemotron"] = args.nvidia
-    assets = [args.media, args.pcm, args.units, args.reazon_gguf]
+    resolved_vad = (
+        args.vad_path
+        if args.vad_path is not None
+        else (args.ane_dir.parent / "reazonspeech-assets/silero_vad.onnx")
+    )
+    if not resolved_vad.is_file():
+        raise RuntimeError(f"BLOCKED: silero_vad.onnx missing at {resolved_vad}")
+    assets = [args.media, args.pcm, args.units, args.reazon_gguf, resolved_vad]
     assets.extend(p for p in sorted(args.ane_dir.rglob("*")) if p.is_file())
     assets.extend(directory / name for directory in candidate_dirs.values() for name in MODEL_FILES.values())
     repo = Path(__file__).resolve().parents[2]
@@ -246,7 +258,7 @@ def main() -> None:
     save("manifest", manifest)
     from p0.stage8_eval.model_adapters import NeMoAneASRAdapter
 
-    adapter = NeMoAneASRAdapter(args.ane_dir, args.reazon_gguf)
+    adapter = NeMoAneASRAdapter(args.ane_dir, args.reazon_gguf, vad_path=args.vad_path)
     music_probes = {}
     try:
         baseline = run_asr_units(adapter, pcm, units)

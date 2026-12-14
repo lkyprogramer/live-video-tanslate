@@ -34,6 +34,111 @@ _NON_SPEECH_STRIP = re.compile(r"[\s\u3000、。．，？！?!「」『』（）
 
 def _has_meaningful_ja(text: str) -> bool:
     return bool(text and _NON_SPEECH_STRIP.sub("", text))
+
+
+BGM_GATE_MIN_AUDIO_S = 1.5
+BGM_GATE_MAX_CPS = 4.5
+BGM_GATE_MIN_MAX_PROB = 0.45
+BGM_GATE_MIN_SPEECH_FRAMES = 2
+BGM_GATE_FRAME_PROB = 0.50
+
+
+class SileroSpeechGate:
+    """Thread-local / single-worker unpadded Silero ONNX scorer to reject sparse BGM hallucinations."""
+
+    _WIN = 512
+
+    def __init__(self, vad_path: Path):
+        vad_file = Path(vad_path)
+        if not vad_file.is_file():
+            raise FileNotFoundError(f"Silero VAD ONNX missing: {vad_file}")
+        import onnxruntime as ort
+
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 1
+        so.inter_op_num_threads = 1
+        so.log_severity_level = 3
+        self._sess = ort.InferenceSession(str(vad_file), sess_options=so, providers=["CPUExecutionProvider"])
+        in_names = {inp.name for inp in self._sess.get_inputs()}
+        if not {"x", "h", "c"}.issubset(in_names):
+            raise ValueError(f"Incompatible Silero ONNX inputs {sorted(in_names)}; expected x, h, c")
+
+    def speech_stats(self, samples: np.ndarray) -> tuple[float, int, int]:
+        """Return (max_prob, frames_ge_0.50, n_frames) on unpadded 16kHz mono float32 PCM."""
+        audio = np.ascontiguousarray(samples, dtype=np.float32).reshape(-1)
+        if audio.size == 0:
+            return 0.0, 0, 0
+        win = self._WIN
+        n_frames = (audio.size + win - 1) // win
+        if audio.size % win == 0:
+            frames = audio.reshape(n_frames, win)
+        else:
+            padded = np.zeros(n_frames * win, dtype=np.float32)
+            padded[: audio.size] = audio
+            frames = padded.reshape(n_frames, win)
+        h = np.zeros((2, 1, 64), dtype=np.float32)
+        c = np.zeros((2, 1, 64), dtype=np.float32)
+        max_prob = 0.0
+        speech_frames = 0
+        for i in range(n_frames):
+            out, h, c = self._sess.run(None, {"x": frames[i : i + 1], "h": h, "c": c})
+            prob = float(out[0, 0])
+            if prob > max_prob:
+                max_prob = prob
+            if prob >= BGM_GATE_FRAME_PROB:
+                speech_frames += 1
+        return max_prob, speech_frames, n_frames
+
+    def has_speech(
+        self,
+        samples: np.ndarray,
+        *,
+        min_max_prob: float = BGM_GATE_MIN_MAX_PROB,
+        min_speech_frames: int = BGM_GATE_MIN_SPEECH_FRAMES,
+    ) -> bool:
+        max_prob, speech_frames, _ = self.speech_stats(samples)
+        return max_prob >= min_max_prob and speech_frames >= min_speech_frames
+
+
+def _slice_owned_pcm(
+    samples: np.ndarray,
+    *,
+    start_sample: int = 0,
+    dedup_before_sample: int = 0,
+) -> np.ndarray:
+    audio = np.ascontiguousarray(samples, dtype=np.float32)
+    if dedup_before_sample > start_sample:
+        owned_off = min(len(audio), max(0, int(dedup_before_sample - start_sample)))
+        return audio[owned_off:]
+    return audio
+
+
+def filter_bgm_hallucination(
+    text: str,
+    samples: np.ndarray,
+    *,
+    speech_gate: SileroSpeechGate | None,
+    min_audio_s: float = BGM_GATE_MIN_AUDIO_S,
+    max_cps: float = BGM_GATE_MAX_CPS,
+    min_max_prob: float = BGM_GATE_MIN_MAX_PROB,
+    min_speech_frames: int = BGM_GATE_MIN_SPEECH_FRAMES,
+) -> tuple[str, str | None]:
+    """Suppress sparse hallucinations on >=1.5s non-speech/BGM segments without dropping real dialogue."""
+    if not text or speech_gate is None:
+        return text, None
+    dur_s = len(samples) / float(RATE)
+    if dur_s < min_audio_s:
+        return text, None
+    n_chars = len(_NON_SPEECH_STRIP.sub("", text))
+    if n_chars == 0 or (n_chars / dur_s) >= max_cps:
+        return text, None
+    if not speech_gate.has_speech(
+        samples,
+        min_max_prob=min_max_prob,
+        min_speech_frames=min_speech_frames,
+    ):
+        return "", "bgm_low_speech_prob"
+    return text, None
 VAD_SHA = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
 MODEL_FILES = (
     "encoder-epoch-99-avg-1.int8.onnx", "decoder-epoch-99-avg-1.onnx",
@@ -768,6 +873,10 @@ class SpeechCppNeMoRecognizer:
         import sherpa_onnx
 
         self.sherpa = sherpa_onnx
+        self._vad_path = Path(vad_path)
+        self._speech_gate: SileroSpeechGate | None = None
+        self._speech_gate_failed = False
+        self._speech_gate_lock = threading.Lock()
         self.vad_config = silero_config(vad_path, config.vad_pause_ms)
         self._decoding = config.decoding.encode("utf-8")
         self._device = getattr(config, "device", "cpu")
@@ -779,6 +888,7 @@ class SpeechCppNeMoRecognizer:
         self.last_decode_meta: dict = {
             "backend": "uninitialized",
             "fallback_reason": None,
+            "bgm_filtered": None,
             "timings": None,
         }
         if self._device == "ane":
@@ -875,6 +985,30 @@ class SpeechCppNeMoRecognizer:
     def ane_active(self) -> bool:
         return bool(getattr(self, "_ane", None) is not None and not self._ane.retired)
 
+    def _get_speech_gate(self) -> SileroSpeechGate | None:
+        gate = getattr(self, "_speech_gate", None)
+        if gate is not None or getattr(self, "_speech_gate_failed", False):
+            return gate
+        lock = getattr(self, "_speech_gate_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._speech_gate_lock = lock
+        with lock:
+            gate = getattr(self, "_speech_gate", None)
+            if gate is not None or getattr(self, "_speech_gate_failed", False):
+                return gate
+            vad_path = getattr(self, "_vad_path", None)
+            if vad_path is None or not Path(vad_path).is_file():
+                return None
+            try:
+                gate = SileroSpeechGate(Path(vad_path))
+            except Exception as exc:
+                self._speech_gate_failed = True
+                log.warning("SileroSpeechGate init failed (%s); BGM suppression disabled", exc)
+                return None
+            self._speech_gate = gate
+            return gate
+
     def new_vad(self):
         return self.sherpa.VoiceActivityDetector(self.vad_config, buffer_size_in_seconds=120)
 
@@ -901,6 +1035,11 @@ class SpeechCppNeMoRecognizer:
         cpp_decoding_bytes = b"beam" if decoding_str == "hybrid" else decoding_str.encode("utf-8")
         ane_mode = 0 if decoding_str == "greedy" else (2 if decoding_str == "hybrid" else 1)
         audio = np.ascontiguousarray(samples, dtype=np.float32)
+        owned_audio = _slice_owned_pcm(
+            audio,
+            start_sample=start_sample,
+            dedup_before_sample=dedup_before_sample,
+        )
         fallback_reason: str | None = None
         if self._device == "ane":
             ane = getattr(self, "_ane", None)
@@ -914,10 +1053,16 @@ class SpeechCppNeMoRecognizer:
                         start_sample=start_sample,
                         dedup_before_sample=dedup_before_sample,
                     )
+                    text_ane, bgm_reason = filter_bgm_hallucination(
+                        text_ane,
+                        owned_audio,
+                        speech_gate=self._get_speech_gate(),
+                    )
                     self.last_decode_meta = {
                         "backend": "ane",
                         "decoding": decoding_str,
                         "fallback_reason": None,
+                        "bgm_filtered": bgm_reason,
                         "timings": getattr(ane, "last_timings", None),
                     }
                     return text_ane
@@ -933,6 +1078,7 @@ class SpeechCppNeMoRecognizer:
                     if ane is not None
                     else (getattr(self, "_ane_init_fallback_reason", None) or "ane_unavailable")
                 )
+        unpadded_audio = audio
         lock_ctx = gpu_lock if (gpu_lock is not None and self._fallback_device == "gpu") else nullcontext()
         with lock_ctx:
             if cancel_event is not None and cancel_event.is_set():
@@ -982,15 +1128,24 @@ class SpeechCppNeMoRecognizer:
                 if not used_timed_filter and not text:
                     raw = self._lib.speech_result_text(res)
                     text = raw.decode("utf-8", "replace").strip() if raw else ""
+                if text in ("ピッ!", "ピッ", "ピッ。"):
+                    text = ""
+                else:
+                    text = _collapse_repetition(text)
+                gate_audio = owned_audio if (used_timed_filter or dedup_before_sample <= start_sample) else unpadded_audio
+                text, bgm_reason = filter_bgm_hallucination(
+                    text,
+                    gate_audio,
+                    speech_gate=self._get_speech_gate(),
+                )
                 self.last_decode_meta = {
                     "backend": f"speech_cpp_{self._fallback_device}",
                     "decoding": decoding_str,
                     "fallback_reason": fallback_reason,
+                    "bgm_filtered": bgm_reason,
                     "timings": None,
                 }
-                if text in ("ピッ!", "ピッ", "ピッ。"):
-                    return ""
-                return _collapse_repetition(text)
+                return text
             finally:
                 self._lib.speech_request_free(req)
 
@@ -1889,6 +2044,8 @@ class LocalSession:
             fields["asr_backend"] = meta["backend"]
         if meta.get("fallback_reason"):
             fields["fallback_reason"] = meta["fallback_reason"]
+        if meta.get("bgm_filtered"):
+            fields["bgm_filtered"] = meta["bgm_filtered"]
         if meta.get("timings"):
             fields["ane_timings"] = meta["timings"]
         return fields
@@ -1916,7 +2073,9 @@ class LocalSession:
     ) -> str:
         raw_text = text
         guard_action = "none"
-        if item.best_draft_ja:
+        meta = getattr(self.backend.recognizer, "last_decode_meta", None)
+        bgm_filtered = meta.get("bgm_filtered") if isinstance(meta, dict) else None
+        if item.best_draft_ja and not bgm_filtered:
             draft_norm = _NON_SPEECH_STRIP.sub("", item.best_draft_ja)
             final_norm = _NON_SPEECH_STRIP.sub("", text)
             threshold = max(4, int(len(draft_norm) * 0.55))
@@ -1940,13 +2099,39 @@ class LocalSession:
                     text, guard_action = await asyncio.shield(self.asr_work)
                     if self.cancelled.is_set():
                         return ""
+                    retry_meta = getattr(self.backend.recognizer, "last_decode_meta", None)
+                    retry_bgm = retry_meta.get("bgm_filtered") if isinstance(retry_meta, dict) else None
+                    if retry_bgm and guard_action in ("fallback_draft", "merged_draft_tail"):
+                        text = ""
+                        guard_action = "none"
+                        bgm_filtered = retry_bgm
                 else:
                     text, guard_action = _guard_final_against_draft(text, item)
+                if guard_action in ("fallback_draft", "merged_draft_tail") and self.backend.uses_speech_cpp_asr:
+                    rec = self.backend.recognizer
+                    get_gate = getattr(rec, "_get_speech_gate", None)
+                    gate = get_gate() if callable(get_gate) else getattr(rec, "_speech_gate", None)
+                    owned = _slice_owned_pcm(
+                        item.samples,
+                        start_sample=item.start_sample,
+                        dedup_before_sample=item.dedup_before_sample,
+                    )
+                    if (
+                        gate is not None
+                        and len(owned) / float(RATE) >= BGM_GATE_MIN_AUDIO_S
+                        and not gate.has_speech(owned)
+                    ):
+                        text = ""
+                        guard_action = "none"
+                        bgm_filtered = "bgm_low_speech_prob"
         meaningful = _has_meaningful_ja(text)
         extra = self._asr_trace_fields()
         if guard_action != "none":
             extra["draft_guard"] = guard_action
-        if text and not meaningful:
+        if bgm_filtered and not text:
+            extra["bgm_filtered"] = str(bgm_filtered)
+            extra["mt_skipped"] = str(bgm_filtered)
+        elif text and not meaningful:
             extra["mt_skipped"] = "punct_only"
         if meaningful:
             self._last_ja = text
@@ -2045,7 +2230,10 @@ class LocalSession:
                     self._last_ja = text
                 if self.record:
                     extra = self._asr_trace_fields()
-                    if text and not meaningful:
+                    bgm_filtered = extra.get("bgm_filtered")
+                    if bgm_filtered and not text:
+                        extra["mt_skipped"] = str(bgm_filtered)
+                    elif text and not meaningful:
                         extra["mt_skipped"] = "punct_only"
                     self.record("asr_end", text_ja=text, **span, **extra)
                 if meaningful:

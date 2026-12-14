@@ -33,10 +33,12 @@ from subtitle_service.local_pipeline import (
     NeMoAneBridge,
     Qwen3AsrRecognizer,
     Qwen3Translator,
+    SileroSpeechGate,
     SpeechCppNeMoRecognizer,
     _NemoAneTimings,
     _NemoAneToken,
     _collapse_repetition,
+    filter_bgm_hallucination,
 )
 from subtitle_service.mt_cache_contract import canonical_messages, canonical_prompt_ids
 from subtitle_service.quality_types import ASRHypothesis, AudioSpan, TokenSpan, TranslationResult
@@ -290,6 +292,8 @@ class NeMoAneASRAdapter:
         decoding: str = "hybrid",
         pad_ms: int = 500,
         model_key: str = "nemo-baseline",
+        vad_path: Path | None = None,
+        enable_bgm_gate: bool = True,
     ) -> None:
         self.model_key = model_key
         self.decoding = decoding
@@ -297,6 +301,23 @@ class NeMoAneASRAdapter:
         self.pad_samples = int(round(self.pad_ms * RATE / 1000.0))
         self.bridge = NeMoAneBridge(Path(ane_dir), Path(gguf_path))
         self._use_beam = 0 if decoding == "greedy" else (2 if decoding == "hybrid" else 1)
+        self._speech_gate: SileroSpeechGate | None = None
+        if enable_bgm_gate:
+            resolved_vad = (
+                Path(vad_path)
+                if vad_path is not None
+                else (Path(ane_dir).parent / "reazonspeech-assets/silero_vad.onnx")
+            )
+            if not resolved_vad.is_file():
+                self.bridge.close()
+                self.bridge = None
+                raise RuntimeError(f"BLOCKED: silero_vad.onnx missing at {resolved_vad}")
+            try:
+                self._speech_gate = SileroSpeechGate(resolved_vad)
+            except Exception:
+                self.bridge.close()
+                self.bridge = None
+                raise
         # Warmup once on 1s silence
         _ = self.bridge.transcribe(
             np.zeros(RATE, dtype=np.float32),
@@ -412,6 +433,18 @@ class NeMoAneASRAdapter:
             flags.append("beep_filtered")
         else:
             text = _collapse_repetition(text)
+        if text and self._speech_gate is not None:
+            t_off = max(0, max(span.target_start, committed_until) - span.input_start)
+            t_end = min(len(audio), max(t_off, span.target_end - span.input_start))
+            owned_audio = audio[t_off:t_end]
+            text, bgm_reason = filter_bgm_hallucination(
+                text,
+                owned_audio,
+                speech_gate=self._speech_gate,
+            )
+            if bgm_reason:
+                final_tokens = []
+                flags.append(bgm_reason)
         return ASRHypothesis(
             span=span,
             text_ja=text,

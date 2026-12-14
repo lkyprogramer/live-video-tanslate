@@ -287,3 +287,54 @@ def test_b4b_diag_parity_nbest_and_beam_helpers():
     with pytest.raises(ValueError, match="missing unit_id"):
         summarize_beam_comparison(base, [exp[0], {**exp[1], "unit_id": "mismatch"}])
 
+
+def test_asr_runner_bgm_flag_retains_full_denominator():
+    from p0.stage8_eval.bench_asr import run_asr_units
+    from p0.stage8_eval.run_round1_nemotron import _summarize_layers
+
+    class BgmAsr:
+        def transcribe(self, pcm_f32, span: AudioSpan, options: dict) -> ASRHypothesis:
+            if span.target_start == 0:
+                return ASRHypothesis(span, "", "nemo-baseline", "hybrid-pad500", [], {"total_ms": 14.0}, ["bgm_low_speech_prob"])
+            return ASRHypothesis(span, "はい。", "nemo-baseline", "hybrid-pad500", [], {"total_ms": 22.0}, [])
+
+    pcm = np.zeros(64000, dtype=np.float32)
+    units = [
+        {"unit_id": "u1", "start_sample": 0, "end_sample": 32000, "reference_ja": "うん。"},
+        {"unit_id": "u2", "start_sample": 32000, "end_sample": 64000, "reference_ja": "はい。"},
+    ]
+    res = run_asr_units(BgmAsr(), pcm, units)
+    assert res["summary"]["failed_unit_count"] == 0
+    assert res["summary"]["empty_unit_count"] == 1
+    assert res["summary"]["error_flags_count"] == {"bgm_low_speech_prob": 1}
+    assert res["summary"]["cer_v2_per_unit"]["D"] == 2
+    layers = _summarize_layers(res["rows"])
+    assert layers["valid_only"]["n"] == 1
+    assert layers["delivered"]["n"] == 2
+    assert layers["delivered"]["cer_v2_counts"]["D"] == 2
+
+
+def test_nemo_ane_adapter_blocks_when_bgm_gate_vad_missing(tmp_path, monkeypatch):
+    import pytest
+    from p0.stage8_eval import model_adapters
+
+    closed = []
+
+    class DummyBridge:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(model_adapters, "NeMoAneBridge", DummyBridge)
+    with pytest.raises(RuntimeError, match="BLOCKED: silero_vad.onnx missing"):
+        model_adapters.NeMoAneASRAdapter(
+            tmp_path / "ane",
+            tmp_path / "m.gguf",
+            vad_path=tmp_path / "missing_silero.onnx",
+            enable_bgm_gate=True,
+        )
+    assert closed == [True]
+
+

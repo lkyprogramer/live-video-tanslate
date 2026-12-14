@@ -2821,4 +2821,343 @@ def test_nemo_ane_w8a32_decoder_modes_and_midbeam_cancel():
         bridge.close()
 
 
+def test_bgm_hallucination_filter_contract():
+    class SpyGate:
+        def __init__(self, speech: bool):
+            self.speech = speech
+            self.calls: list[int] = []
+
+        def has_speech(self, samples, **_kw):
+            self.calls.append(len(samples))
+            return self.speech
+
+    short_pcm = np.zeros(int(1.2 * lp.RATE), dtype=np.float32)
+    gate_low = SpyGate(False)
+    assert lp.filter_bgm_hallucination("うん。", short_pcm, speech_gate=gate_low) == ("うん。", None)
+    assert gate_low.calls == []
+
+    long_pcm = np.zeros(int(2.5 * lp.RATE), dtype=np.float32)
+    # 12 speech chars over 2.5s = 4.8 cps (>= 4.5): real dialogue bypasses gate cleanly.
+    dense_ja = "あいうえおかきくけこさし"
+    assert lp.filter_bgm_hallucination(dense_ja, long_pcm, speech_gate=gate_low) == (dense_ja, None)
+    assert gate_low.calls == []
+
+    # Sparse output (2 chars / 2.5s = 0.8 cps) invokes gate: low prob suppressed, speech kept.
+    assert lp.filter_bgm_hallucination("うん。", long_pcm, speech_gate=gate_low) == ("", "bgm_low_speech_prob")
+    assert gate_low.calls == [len(long_pcm)]
+
+    gate_high = SpyGate(True)
+    assert lp.filter_bgm_hallucination("うん。", long_pcm, speech_gate=gate_high) == ("うん。", None)
+    assert gate_high.calls == [len(long_pcm)]
+
+    # Verify SpeechCppNeMoRecognizer.decode slices owned_audio at dedup_before_sample - start_sample
+    rec = lp.SpeechCppNeMoRecognizer.__new__(lp.SpeechCppNeMoRecognizer)
+    rec._model = object()
+    rec._pad_samples = 8000
+    rec._pad_s = 0.5
+    rec._decoding = b"hybrid"
+    rec._device = "ane"
+    rec._fallback_device = "gpu"
+    rec._ane = type("FakeAne", (), {
+        "retired": False,
+        "last_timings": None,
+        "transcribe": lambda _self, *_a, **_kw: "よいしょ。",
+    })()
+    owned_gate = SpyGate(False)
+    rec._speech_gate = owned_gate
+    rec._speech_gate_failed = False
+
+    # 2.5s total with 0.35s left overlap: owned portion is 2.15s (>= 1.5s, 4/2.15 = 1.86 cps) -> gated!
+    samples_overlap = np.zeros(int(2.5 * lp.RATE), dtype=np.float32)
+    out = rec.decode(
+        samples_overlap,
+        start_sample=10000,
+        dedup_before_sample=10000 + int(0.35 * lp.RATE),
+    )
+    assert out == ""
+    assert owned_gate.calls == [int(2.15 * lp.RATE)]
+    assert rec.last_decode_meta["bgm_filtered"] == "bgm_low_speech_prob"
+
+    # Also test speech.cpp untimed fallback path uses full unpadded audio length when untimed
+    rec._ane = None
+    rec._ane_init_fallback_reason = "ane_retired"
+    untimed_gate = SpyGate(False)
+    rec._speech_gate = untimed_gate
+    rec._speech_gate_failed = False
+
+    class FakeCppUntimedLib:
+        def speech_request_new(self, _m, _rp):
+            return 0
+
+        def speech_request_free(self, _r):
+            pass
+
+        def speech_request_set_audio(self, *_a):
+            return 0
+
+        def speech_request_set_string(self, *_a):
+            return 0
+
+        def speech_request_set_bool(self, *_a):
+            return 0
+
+        def speech_transcribe(self, _r):
+            return 0
+
+        def speech_request_result(self, _r):
+            return 1
+
+        def speech_result_untimed(self, _r):
+            return b"1"
+
+        def speech_result_text(self, _r):
+            return "よいしょ。".encode("utf-8")
+
+    rec._lib = FakeCppUntimedLib()
+    out_fb = rec.decode(
+        samples_overlap,
+        start_sample=10000,
+        dedup_before_sample=10000 + int(0.35 * lp.RATE),
+    )
+    assert out_fb == ""
+    assert rec.last_decode_meta["backend"] == "speech_cpp_gpu"
+    assert rec.last_decode_meta["bgm_filtered"] == "bgm_low_speech_prob"
+    assert untimed_gate.calls == [len(samples_overlap)]
+
+
+def test_local_session_bgm_filtered_skips_draft_guard_and_discards_preview(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from subtitle_service.app import Connection
+
+    class StubTranslator:
+        last_translate_meta = {"stop_reason": "eos", "valid": True}
+
+        @staticmethod
+        def translate_draft(_tr, text_ja, cancel_event=None):
+            return "草稿译文" if text_ja else ""
+
+        @staticmethod
+        def translate(_tr, text_ja, **_kw):
+            return "终态译文" if text_ja else ""
+
+    class FakeWs:
+        def __init__(self):
+            self.sent = []
+
+        async def send_json(self, payload):
+            self.sent.append(payload)
+
+    class FakeVad:
+        def __init__(self):
+            self._emitted = False
+
+        def accept_waveform(self, _arr):
+            pass
+
+        def is_speech_detected(self):
+            return not self._emitted
+
+        def empty(self):
+            return True
+
+        def flush(self):
+            pass
+
+    for use_ane_parallel, scenario_mode in (
+        (True, "final_bgm_filtered"),
+        (True, "final_empty_after_draft"),
+        (True, "retry_beam_bgm_filtered"),
+        (False, "final_empty_after_draft"),
+    ):
+        call_modes: list[int] = []
+
+        class FakeAne:
+            retired = False
+            last_timings = {"total_ms": 15.0}
+
+            def transcribe(self, _audio, *, use_beam, **_kw):
+                call_modes.append(int(use_beam))
+                if use_beam == 0:
+                    return "以前被错误识别的草稿句子。"
+                if scenario_mode == "final_bgm_filtered" and len(call_modes) == 2:
+                    return "よいしょ。"
+                if scenario_mode == "retry_beam_bgm_filtered" and use_beam == 1:
+                    return "うん。"
+                return ""
+
+        rec = lp.SpeechCppNeMoRecognizer.__new__(lp.SpeechCppNeMoRecognizer)
+        rec._model = object()
+        rec._pad_samples = 8000
+        rec._pad_s = 0.5
+        rec._decoding = b"hybrid"
+        rec._device = "ane"
+        rec._fallback_device = "gpu"
+        rec._ane = FakeAne()
+        rec._speech_gate = type("NoSpeechGate", (), {"has_speech": lambda _self, *_a, **_kw: False})()
+        rec._speech_gate_failed = False
+        rec._speech_gate_lock = threading.Lock()
+        rec.last_decode_meta = {}
+
+        class StubBackend:
+            uses_mlx_asr = False
+            uses_speech_cpp_asr = True
+            uses_gpu_scheduler = not use_ane_parallel
+            uses_ane_asr = True
+            ane_runtime_active = use_ane_parallel
+            recognizer = rec
+            translator = StubTranslator()
+            asr_pool = ThreadPoolExecutor(max_workers=1)
+            mt_pool = ThreadPoolExecutor(max_workers=1)
+            vad_pool = ThreadPoolExecutor(max_workers=1)
+            _gpu_fallback_lock = threading.Lock()
+            profile = SimpleNamespace(
+                asr=SimpleNamespace(max_segment_s=2.8, overlap_ms=350, draft_interval_s=0.0)
+            )
+
+        traces = []
+
+        def record(stage, **fields):
+            traces.append((stage, fields))
+
+        async def scenario():
+            b = StubBackend()
+            ws = FakeWs()
+            conn = Connection(ws, None)
+            conn.session_id = "s-test"
+            conn.active = True
+            conn.accepted = int(5.0 * lp.RATE)
+            sess = lp.LocalSession(b, FakeVad(), lp._NoopSession(), conn.emit, record)
+            # Trigger real draft -> final -> Connection.emit lifecycle
+            snap = lp._DraftSnapshot(0, int(1.8 * lp.RATE), np.zeros(int(1.8 * lp.RATE), dtype=np.float32), 0)
+            sess._pending_draft = snap
+            if use_ane_parallel:
+                sess._ane_asr_ready.set()
+                for _ in range(100):
+                    if any(m.get("type") == "caption_delta" for m in ws.sent):
+                        break
+                    await asyncio.sleep(0.01)
+            else:
+                sess._work_ready.set()
+                for _ in range(100):
+                    if any(m.get("type") == "caption_delta" for m in ws.sent):
+                        break
+                    await asyncio.sleep(0.01)
+            assert any(m.get("type") == "caption_delta" and m.get("text_zh") == "草稿译文" for m in ws.sent)
+
+            item = lp._PendingAudio(
+                segment_id=7,
+                start_sample=0,
+                end_sample=int(2.5 * lp.RATE),
+                samples=np.zeros(int(2.5 * lp.RATE), dtype=np.float32),
+                has_overlap=False,
+                dedup_before_sample=0,
+                best_draft_ja=sess._active_draft_best[2] if sess._active_draft_best else "以前被错误识别的草稿句子。",
+                best_draft_end_sample=int(1.8 * lp.RATE),
+            )
+            sess._asr_queue.append(item)
+            if use_ane_parallel:
+                sess._asr_input_done = True
+                sess._ane_asr_ready.set()
+                await asyncio.shield(sess._cpp_asr_task)
+                await asyncio.shield(sess.mt_task)
+            else:
+                sess._input_done = True
+                sess._work_ready.set()
+                await asyncio.shield(sess.mt_task)
+            await sess.aclose()
+            b.asr_pool.shutdown()
+            b.mt_pool.shutdown()
+            b.vad_pool.shutdown()
+            return ws.sent
+
+        sent_msgs = asyncio.run(scenario())
+        assert not any(m.get("type") == "caption" for m in sent_msgs), (use_ane_parallel, scenario_mode, sent_msgs)
+        assert any(m.get("type") == "caption_discard" and m.get("reason") == "asr_empty" for m in sent_msgs), (
+            use_ane_parallel, scenario_mode, sent_msgs
+        )
+        asr_ends = [f for st, f in traces if st == "asr_end"]
+        assert len(asr_ends) == 1
+        assert asr_ends[0]["text_ja"] == ""
+        assert asr_ends[0]["bgm_filtered"] == "bgm_low_speech_prob"
+        assert asr_ends[0]["mt_skipped"] == "bgm_low_speech_prob"
+        assert "draft_guard" not in asr_ends[0]
+
+
+def test_nemo_ane_hybrid_confidence_floor_and_silero_gate_real_assets():
+    import ctypes
+    import json
+
+    ane_dir = ROOT / ".model-cache/nemo-ane"
+    gguf_path = ROOT / ".model-cache/speech-cpp/reazonspeech-nemo-619M-v2-Q8_0.gguf"
+    vad_path = ROOT / ".model-cache/reazonspeech-assets/silero_vad.onnx"
+    if not lp.NeMoAneBridge.is_ready(ane_dir) or not gguf_path.is_file() or not vad_path.is_file():
+        pytest.skip("local ANE or Silero VAD assets not present")
+
+    gate = lp.SileroSpeechGate(vad_path)
+    t = np.linspace(0.0, 2.5, int(2.5 * lp.RATE), endpoint=False, dtype=np.float32)
+    bgm_tone = (
+        0.03 * np.sin(2.0 * np.pi * 220.0 * t)
+        + 0.02 * np.sin(2.0 * np.pi * 330.0 * t)
+        + 0.01 * np.sin(2.0 * np.pi * 440.0 * t)
+    ).astype(np.float32)
+    max_p, n05, n_fr = gate.speech_stats(bgm_tone)
+    assert n_fr >= 75 and n05 == 0 and max_p < 0.45
+    assert gate.has_speech(bgm_tone) is False
+    assert lp.filter_bgm_hallucination("よいしょ。", bgm_tone, speech_gate=gate) == ("", "bgm_low_speech_prob")
+
+    bridge = lp.NeMoAneBridge(ane_dir, gguf_path)
+    try:
+        lib = bridge._lib
+        lib.nemo_ane_transcribe_diag.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            lp.NeMoAneBridge._CANCEL_CB,
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(lp._NemoAneToken),
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.nemo_ane_transcribe_diag.restype = ctypes.c_int
+
+        pcm = np.ascontiguousarray(bgm_tone, dtype=np.float32)
+        pcm_ptr = pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        never_cancel = lp.NeMoAneBridge._CANCEL_CB(lambda _ud: 0)
+        outputs = {}
+        for mode in (0, 1, 2):
+            prod_buf = ctypes.create_string_buffer(8192)
+            prod_toks = (lp._NemoAneToken * 512)()
+            prod_n = ctypes.c_int32(0)
+            rc_prod = lib.nemo_ane_transcribe(
+                bridge._handle, pcm_ptr, pcm.size, 8000, mode, never_cancel, None,
+                prod_buf, len(prod_buf), prod_toks, 512, ctypes.byref(prod_n), None, 0,
+            )
+            diag_buf = ctypes.create_string_buffer(8192)
+            diag_toks = (lp._NemoAneToken * 512)()
+            diag_n = ctypes.c_int32(0)
+            triggered = ctypes.c_int32(0)
+            nbest_buf = ctypes.create_string_buffer(32768)
+            rc_diag = lib.nemo_ane_transcribe_diag(
+                bridge._handle, pcm_ptr, pcm.size, 8000, mode, never_cancel, None,
+                diag_buf, len(diag_buf), diag_toks, 512, ctypes.byref(diag_n), ctypes.byref(triggered), nbest_buf, len(nbest_buf),
+            )
+            assert rc_prod == 0 and rc_diag == 0
+            assert prod_buf.value == diag_buf.value
+            outputs[mode] = (diag_buf.value, json.loads(nbest_buf.value.decode("utf-8")), int(triggered.value))
+        assert outputs[2][2] == 1
+        if outputs[2][1] and outputs[2][1][0]["norm_score"] < -0.75:
+            assert outputs[2][0] == outputs[0][0]
+    finally:
+        bridge.close()
+
+
+
 
