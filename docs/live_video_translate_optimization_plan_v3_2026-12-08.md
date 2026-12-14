@@ -1,6 +1,6 @@
 # 实时日中字幕翻译：Stage 8 后续精简可执行优化方案（v3.2）
 
-**编制日期：2026-12-08（2026-12-10 v3.1/v3.2 持续更新）**  
+**编制日期：2026-12-08（2026-12-10 v3.1/v3.2，2026-12-14 补充纯 BGM 抑制收口）**  
 **适用项目：`lkyprogramer/live-video-tanslate` · Apple M1 Pro（10 核 CPU / 16 核 GPU / 32 GiB 内存，macOS 26.7.2）**  
 **定位**：作为日常执行的精简主方案，替代 [v2.0 联合方案](live_video_translate_tstt_cohere_integrated_plan_v2_2026-12-08.md)（v2 保留为 Cohere Core ML ABI 与 TSTT 算子数学参考手册）；v3.1 补充纳入 OpenAI Realtime API 实测及三项外部原生推理项目（`antirez/cohere-asr.c`、`justrach/nanoattention`、`rjwittams/earshot`）的源码级评估与融合结论。
 
@@ -246,3 +246,21 @@ flowchart TD
   - W8A32 4 线程 NEON 解码与 Metal GPU `Hy-MT3` 并行零争用、零掉帧回归，实播 `asr_end` P95 下降 `44.3%`（`184.85 → 102.92 ms`），端到端 `seg_end→ws` P50 压缩至 `371.11 ms`（相对第 1 代累计 `-43.2%`）。
   - 本轮 `stability_verdict = PASS`（`G0/G1/G3 PASS`）；整体验收呈 `BLOCKED` 仅因缺少独立未见剧集（`G4: HOLDOUT_MISSING`）以及 Stage 7 `deployed` 臂缺少单元级 DOM 历史对照。
   - **收口评估**：剩余端到端等待主要来自前端 VAD / 切分窗（而非仅占 `46ms + 182ms` 的推理计算），继续做算子微调（E01 / `logsoftmax`）边际收益极低；后续聚焦 **纯 BGM 幻觉抑制**、**EP01 `45m+10m` soak** 与 **未见剧集 holdout 闭环**，或直接日常使用。
+
+### 6.6 纯 BGM 音乐幻觉双层抑制与零退化收口（2026-12-14）
+
+- **背景与实测分布**：
+  - 全集 EP01（`2690s`，`947` 个流式 VAD 分片，`17` 段纯 `'♪～'` 约 `200s`）中，前端流式 Silero VAD（`threshold=0.5, min_speech_duration=0.15s`）已拦截 `16/17` 段纯 BGM；离线探针 `60–70s` 的 `4/4` 幻觉源自无前端 VAD 直调 `NeMo-v2 ANE` 时的两类根因：`hybrid` 模式无置信下限覆盖 `greedy`，以及 `greedy` 在纯音乐上偶发高分短叹词。
+- **两层最小充分改动**：
+  1. **C++ `hybrid` 低置信 beam 门限**（[nemo_ane.mm](../engine/native/nemo_ane.mm)）：在 `nemo_ane_transcribe_diag` 与 `nemo_ane_transcribe` 中统一引入 `kHybridBeamMinNormScore = -0.75`，仅当 `count_speech_codepoints(txt_b) > g_chars && best_norm >= -0.75` 时允许 `beam` 替换 `greedy`。重编 `.model-cache/nemo-ane/libnemo_ane.dylib`（SHA-256：`449ec2be980bec3b6bb774dae06b56c366c2b4252414ab118d4b810614872bec`）。
+  2. **稀疏长窗条件 Silero 复核与草稿终态守卫**（[local_pipeline.py](../engine/src/subtitle_service/local_pipeline.py)、[model_adapters.py](../p0/stage8_eval/model_adapters.py)、[run_round1_nemotron.py](../p0/stage8_eval/run_round1_nemotron.py)）：新增单线程 CPU `SileroSpeechGate`（复用 `silero_vad.onnx` v4 `{"x","h","c"}`，严格不加 zero-padding `pad0`、每次调用独立零状态），在 `filter_bgm_hallucination` 中仅对 `dur_s >= 1.5s` 且 `cps < 4.5` 的稀疏输出触发复核（要求 `max_prob >= 0.45` 且 `frames(prob >= 0.50) >= 2`，否则拦截记 `bgm_low_speech_prob`），密集正常对话与 `< 1.5s` 短语音零开销、零误杀；`LocalSession._finalize_asr_result` 在 `bgm_filtered` 或 `retry_beam` 拦截路径阻止 `_guard_final_against_draft` 复活幻觉草稿，走既有 `CaptionDiscard(..., "asr_empty", ...)` 终态契约；`NeMoAneASRAdapter` 与 `run_round1_nemotron.py` 在缺失 `silero_vad.onnx` 时硬 `BLOCKED` 报错。
+- **验证与评审结果**：
+  - **最终代码全量单测**：`PYTHONPATH=.:engine/src engine/.venv/bin/pytest engine/tests p0/stage8_eval/tests -rs -q` → **`127 passed`**（含 [test_m1_pro_hq.py](../engine/tests/test_m1_pro_hq.py) 真机多模式 parity / 真实 `LocalSession` 生命周期双调度器测试与 [test_asr_runner.py](../p0/stage8_eval/tests/test_asr_runner.py) 固定分母 / 缺 VAD 阻断测试）。
+  - **最终代码 `0B`（`Dev60` + `60–70s` 纯音乐探针）**：
+    - `60–70s` 纯音乐探针：`4/4 → 0/4`（`annotated_music_only_slices_with_text = 0`；前 2 片由 C++ `hybrid` floor 清零，后 2 片由 `SileroSpeechGate` 拦截）。
+    - `Dev60`（`N=850`）：`per_unit CER = 33.65%`（`S=78, D=193, I=15, dist=286`）、`concat CER = 30.82%`（`S=66, D=187, I=9, dist=262`）、`empty_unit_count = 0`、`failed_unit_count = 0`（精确 `0.00 pp` 零退化），`latency P50/P95 = 35.13 / 105.50 ms`，`peak RSS = 527.53 MiB`。
+  - **EP01 45m `65` 个纯 `'♪～'` 切片 + `0–600s` 流式对照**（注：运行于最终对抗评审小修之前，核心滤波阈值与算子未再变动，评审小修涉及的 `retry_beam` 草稿复活防护已由上述 `pytest` 覆盖）：
+    - `65` 个纯 `'♪～'` 切片：`24/65 → 3/65`（剩余 `[1538.77..1541.27]` `'あっ。'`、`[2142.04..2144.54]` `'うん。'`、`[2654.08..2656.58]` `'においが街を'` 片尾演唱人声）。
+    - `0–600s` 流式 `_SmartSegmenter`（`237` chunks）：`w600_scene_cer_per_scene = 0.324657`（`S=269, D=607, I=47, N=2843, dist=923`，精确 `0.00 pp` 不变），`P50/P95 = 34.41 / 85.84 ms`（对照组 `33.28 / 82.17 ms`）。
+  - **独立只读对抗评审**：由独立只读 subagent 完成，检出 1 High（草稿复活边界）+ 4 Medium（懒加载锁、`_run_cpp_asr`/`speech.cpp` untimed 切片对齐、`run_round1_nemotron.py` pre-manifest VAD 与 `--replay` 校验、测试覆盖），已全部修复并通过最终 `127 passed` 与 `0B` 复验。
+- **剩余收口项**：后续仅剩 **EP01 `45m+10m` 长跑 soak（`D-soak`）** 与 **未见剧集 `D-holdout`**（关闭 `G4: HOLDOUT_MISSING`）。
