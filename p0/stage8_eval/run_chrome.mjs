@@ -18,6 +18,7 @@ function parseArgs(argv) {
     else if (a === '--arm') out.arm = argv[++i];
     else if (a === '--out') out.out = argv[++i];
     else if (a === '--duration-s') out.durationS = Number(argv[++i]);
+    else if (a === '--soak-interactive-s') out.soakInteractiveS = Number(argv[++i]);
     else throw Error(`Unknown argument: ${a}`);
   }
   if (!out.manifest) throw Error('Missing required --manifest <path>');
@@ -57,8 +58,14 @@ if (args.durationS !== undefined && Number(manifestDur) !== args.durationS) {
   console.error(`--duration-s=${args.durationS} disagrees with manifest.execution.duration_s=${manifestDur}`);
   process.exit(2);
 }
+const manifestInteractiveS = manifest.arm?.parameters?.soak_interactive_s;
+if (args.soakInteractiveS !== undefined && Number(manifestInteractiveS || 0) !== args.soakInteractiveS) {
+  console.error(`--soak-interactive-s=${args.soakInteractiveS} disagrees with manifest.arm.parameters.soak_interactive_s=${manifestInteractiveS}`);
+  process.exit(2);
+}
 
 const MAX_PLAY_S = Number(manifestDur || 0);
+const SOAK_INTERACTIVE_S = Number(manifestInteractiveS || 0);
 const BASELINE_ROLE = manifest.arm?.baseline_role || 'corrected';
 const SUBTITLES_OFF = BASELINE_ROLE === 'subtitles_off';
 const PROFILE_ID = process.env.TEST_PROFILE || 'm1-pro-nemo';
@@ -135,7 +142,8 @@ function serveVideo(req, res) {
 }
 
 const site = createServer((req, res) => {
-  if (req.url === '/media.mp4') return serveVideo(req, res);
+  const reqPath = (req.url || '/').split('?')[0];
+  if (reqPath === '/media.mp4' || (SOAK_INTERACTIVE_S > 0 && reqPath === '/media2.mp4')) return serveVideo(req, res);
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.end(`<!doctype html><html><head><title>Stage 8 Chrome Harness</title></head>
     <body style="margin:0;background:#111;display:flex;justify-content:center;align-items:center;height:100vh;">
@@ -168,12 +176,16 @@ const clockAnchorsStream = createWriteStream(join(outDir, 'clock_anchors.jsonl')
 const procSamplesStream = createWriteStream(join(outDir, 'proc_samples.jsonl'));
 const lifecycleStream = createWriteStream(join(outDir, 'websocket_lifecycle.jsonl'));
 const capturedPcmStream = createWriteStream(join(outDir, 'captured_pcm.jsonl'), { mode: 0o600 });
+const playbackTicksStream = createWriteStream(join(outDir, 'playback_ticks.jsonl'));
+const interactiveEventsStream = SOAK_INTERACTIVE_S > 0 ? createWriteStream(join(outDir, 'interactive_events.jsonl')) : null;
+let clockAnchorsCount = 0;
 
 const calls = new Map();
 const targetSessions = new Map();
 const sockets = new Map();
 const visibleCues = [];
 const readySessions = [];
+const statusErrorMessages = [];
 const diagCounts = {
   first_pcm_sent: 0,
   ws_received: 0,
@@ -284,7 +296,12 @@ chrome.stdio[4].setEncoding('utf8').on('data', (chunk) => {
           domEventCounts.total++;
           try {
             const obj = JSON.parse(raw);
-            if (obj.is_status) domEventCounts.status++;
+            if (obj.is_status) {
+              domEventCounts.status++;
+              if (obj.text_zh && obj.text_zh !== '正在连接本地字幕服务…') {
+                statusErrorMessages.push(obj.text_zh);
+              }
+            }
             else if (!obj.text_zh) domEventCounts.empty++;
             else if (obj.is_streaming) domEventCounts.streaming++;
             else domEventCounts.final++;
@@ -518,20 +535,44 @@ async function installStage8DomProbe(tab) {
 function summarizeLifecycle() {
   const sessions = [...sockets.values()];
   if (!sessions.some((socket) => socket.sessionId && socket.pcms > 0)) return null;
+  const activeSessions = sessions.filter((socket) => socket.sessionId && socket.pcms > 0);
   const finals = visibleCues.filter((cue) => cue.kind === 'final');
   const finalKeys = new Set(finals.map((cue) => `${cue.session_id}:${cue.seq}`));
-  const socketsBySession = new Map(sessions.map((socket) => [socket.sessionId, socket]));
-  const hiddenFinals = sessions.reduce((total, socket) => total + socket.finals.filter((seq) =>
+  const socketsBySession = new Map(activeSessions.map((socket) => [socket.sessionId, socket]));
+  const hiddenFinals = activeSessions.reduce((total, socket) => total + socket.finals.filter((seq) =>
     !finalKeys.has(`${socket.sessionId}:${seq}`)).length, 0);
   const missingTerminalKeys = new Set();
+  const resetInterruptedPreviews = new Set();
+  const nonBusyCount = (sock) => sock.errors.filter((code) => code !== 'busy').length;
+  const maxTerminalSeqBySession = new Map();
+  for (const sock of activeSessions) {
+    let maxSeq = 0;
+    for (const seq of sock.terminalSeqs) if (seq > maxSeq) maxSeq = seq;
+    maxTerminalSeqBySession.set(sock.sessionId, maxSeq);
+  }
   for (const cue of visibleCues) {
     if (cue.kind === 'final') continue;
-    if (!socketsBySession.get(cue.session_id)?.terminalSeqs.has(cue.seq)) {
-      missingTerminalKeys.add(`${cue.session_id}:${cue.seq}`);
+    const sock = socketsBySession.get(cue.session_id);
+    if (!sock?.terminalSeqs.has(cue.seq)) {
+      const k = `${cue.session_id}:${cue.seq}`;
+      const maxTerm = maxTerminalSeqBySession.get(cue.session_id) ?? 0;
+      if (
+        SOAK_INTERACTIVE_S > 0 &&
+        sock &&
+        sock.closed &&
+        !sock.finished &&
+        sock.frameErrors.length === 0 &&
+        nonBusyCount(sock) === 0 &&
+        cue.seq > maxTerm
+      ) {
+        resetInterruptedPreviews.add(k);
+      } else {
+        missingTerminalKeys.add(k);
+      }
     }
   }
   let oldEpochCommits = 0;
-  let outOfOrderFinals = sessions.reduce((sum, socket) => sum + socket.finals.filter((seq, idx) =>
+  let outOfOrderFinals = activeSessions.reduce((sum, socket) => sum + socket.finals.filter((seq, idx) =>
     idx > 0 && seq <= socket.finals[idx - 1]).length, 0);
   const lastFinalSeqs = new Map();
   for (const final of finals) {
@@ -539,6 +580,41 @@ function summarizeLifecycle() {
     if (!current || current.session_id !== final.session_id || current.epoch !== final.epoch) oldEpochCommits++;
     if (lastFinalSeqs.has(final.session_id) && final.seq <= lastFinalSeqs.get(final.session_id)) outOfOrderFinals++;
     lastFinalSeqs.set(final.session_id, final.seq);
+  }
+  const busyErrors = sessions.reduce((sum, socket) => sum + socket.errors.filter((c) => c === 'busy').length, 0);
+  const nonBusyErrors = sessions.reduce((sum, socket) => sum + nonBusyCount(socket), 0);
+  const frameErrors = sessions.reduce((sum, socket) => sum + socket.frameErrors.length, 0);
+  if (SOAK_INTERACTIVE_S > 0) {
+    const lastActive = activeSessions[activeSessions.length - 1];
+    const lastActiveNoSubtitles = Boolean(
+      lastActive &&
+      lastActive.pcms > 80 &&
+      lastActive.finals.length === 0 &&
+      !visibleCues.some((cue) => cue.session_id === lastActive.sessionId),
+    );
+    return {
+      new_disconnects: sessions.filter((socket) => socket.frameErrors.length > 0 || nonBusyCount(socket) > 0).length,
+      client_closed_sessions: sessions.filter((socket) => socket.closed && !socket.finished).length,
+      new_overloads: sessions.flatMap((socket) => socket.errors).filter((code) => code === 'overloaded').length,
+      old_epoch_commits: readySessions.length > 0 ? oldEpochCommits : null,
+      hidden_finals: hiddenFinals,
+      reset_interrupted_previews: resetInterruptedPreviews.size,
+      silent_final_drops: hiddenFinals + missingTerminalKeys.size,
+      out_of_order_final_accepts: outOfOrderFinals,
+      duplicate_cue_terminals: sessions.reduce((sum, socket) => sum + socket.duplicateTerminals, 0),
+      protocol_decode_errors: sessions.reduce((sum, socket) => sum + socket.protocolErrors, 0),
+      backend_errors: sessions.reduce((sum, socket) => sum + socket.errors.length, 0),
+      busy_errors: busyErrors,
+      non_busy_backend_errors: nonBusyErrors,
+      frame_errors: frameErrors,
+      total_sessions: activeSessions.length,
+      extension_stopped_with_error: statusErrorMessages.length > 0 || lastActiveNoSubtitles,
+      status_error_messages: statusErrorMessages.slice(0, 10),
+      ws_finals: activeSessions.reduce((sum, socket) => sum + socket.finals.length, 0),
+      dom_finals: finals.length,
+      drain_finished: null,
+      captured_pcm_frames: sessions.reduce((sum, socket) => sum + socket.pcms, 0),
+    };
   }
   return {
     new_disconnects: sessions.filter((socket) => (socket.closed || socket.frameErrors.length > 0) && !socket.finished).length,
@@ -688,20 +764,165 @@ try {
   }
   let lastProgressT = -1;
   let stallTicks = 0;
-  const maxWallMs = MAX_PLAY_S > 0 ? (MAX_PLAY_S + 30) * 1000 : 52 * 60 * 1000;
+  let loopTicks = 0;
+  const maxWallMs = SOAK_INTERACTIVE_S > 0
+    ? (SOAK_INTERACTIVE_S + 45) * 1000
+    : (MAX_PLAY_S > 0 ? (MAX_PLAY_S + 30) * 1000 : 52 * 60 * 1000);
   let drain = null;
+  let switchCount = 0;
+  const interactiveSchedule = SOAK_INTERACTIVE_S <= 0
+    ? []
+    : (SOAK_INTERACTIVE_S <= 60
+      ? [
+          { atS: 6, kind: 'pause' },
+          { atS: 8, kind: 'resume' },
+          { atS: 12, kind: 'seek', targetS: 25 },
+          { atS: 16, kind: 'burst_seek', targets: [15, 28, 35, 20, 14] },
+          { atS: 22, kind: 'src_switch', targetS: 18 },
+        ]
+      : [
+          // Cycle 0
+          { atS: 45, kind: 'pause' },
+          { atS: 53, kind: 'resume' },
+          { atS: 72, kind: 'seek', targetS: 56 }, // traverses pure BGM 55-82.6s
+          { atS: 95, kind: 'burst_seek', targets: [85, 300, 900, 1500, 120] },
+          { atS: 122, kind: 'src_switch', targetS: 200 },
+          // Cycle 1
+          { atS: 165, kind: 'pause' },
+          { atS: 173, kind: 'resume' },
+          { atS: 195, kind: 'seek', targetS: 900 },
+          { atS: 222, kind: 'burst_seek', targets: [920, 1800, 2100, 2400, 600] },
+          { atS: 250, kind: 'src_switch', targetS: 1500 },
+          // Cycle 2
+          { atS: 315, kind: 'pause' },
+          { atS: 323, kind: 'resume' },
+          { atS: 345, kind: 'seek', targetS: 1800 },
+          { atS: 372, kind: 'burst_seek', targets: [1820, 300, 2100, 2500, 14] },
+          { atS: 400, kind: 'src_switch', targetS: 2100 },
+          // Cycle 3
+          { atS: 465, kind: 'pause' },
+          { atS: 473, kind: 'resume' },
+          { atS: 495, kind: 'seek', targetS: 2400 },
+          { atS: 522, kind: 'burst_seek', targets: [2420, 450, 750, 1050, 1350] },
+          { atS: 550, kind: 'src_switch', targetS: 300 },
+        ].filter((item) => item.atS < SOAK_INTERACTIVE_S - 4));
+  let scheduleCursor = 0;
+
+  async function flushClockAnchors() {
+    const anchors = await evaluate(tab, 'window.__stage8Anchors ? window.__stage8Anchors.splice(0) : []');
+    for (const anchor of anchors) {
+      clockAnchorsStream.write(JSON.stringify(anchor) + '\n');
+      clockAnchorsCount++;
+    }
+  }
+
+  async function runInteractiveAction(item, elapsedS) {
+    const beforeT = await evaluate(tab, 'Number(document.querySelector("video").currentTime.toFixed(2))');
+    let afterT = beforeT;
+    let detail = {};
+    if (item.kind === 'pause') {
+      await evaluate(tab, 'document.querySelector("video").pause()');
+      afterT = await evaluate(tab, 'Number(document.querySelector("video").currentTime.toFixed(2))');
+    } else if (item.kind === 'resume') {
+      await evaluate(tab, 'document.querySelector("video").play()', true);
+      afterT = await evaluate(tab, 'Number(document.querySelector("video").currentTime.toFixed(2))');
+    } else if (item.kind === 'seek') {
+      afterT = await evaluate(tab, `(() => {
+        const v = document.querySelector('video');
+        const d = Number.isFinite(v.duration) && v.duration > 12 ? v.duration : 10000;
+        const tgt = Math.min(${item.targetS}, Math.max(1, d - 10));
+        v.currentTime = tgt;
+        return Number(v.currentTime.toFixed(2));
+      })()`);
+      detail = { target_s: item.targetS };
+    } else if (item.kind === 'burst_seek') {
+      const intervalMs = SOAK_INTERACTIVE_S <= 60 ? 250 : 350;
+      const jumps = [];
+      for (const tgt of item.targets) {
+        const cur = await evaluate(tab, `(() => {
+          const v = document.querySelector('video');
+          const d = Number.isFinite(v.duration) && v.duration > 12 ? v.duration : 10000;
+          v.currentTime = Math.min(${tgt}, Math.max(1, d - 10));
+          return Number(v.currentTime.toFixed(2));
+        })()`);
+        jumps.push(cur);
+        await sleep(intervalMs);
+      }
+      afterT = jumps[jumps.length - 1] ?? beforeT;
+      detail = { targets: item.targets, landed: jumps };
+    } else if (item.kind === 'src_switch') {
+      switchCount++;
+      const nextSrc = switchCount % 2 === 1 ? '/media2.mp4' : '/media.mp4';
+      afterT = await evaluate(tab, `(async () => {
+        const v = document.querySelector('video');
+        await new Promise((res) => {
+          let done = false;
+          const finish = () => { if (!done) { done = true; res(); } };
+          v.addEventListener('loadedmetadata', finish, { once: true });
+          setTimeout(finish, 5000);
+          v.src = ${JSON.stringify(nextSrc)};
+          v.load();
+        });
+        const d = Number.isFinite(v.duration) && v.duration > 12 ? v.duration : 10000;
+        v.currentTime = Math.min(${item.targetS}, Math.max(1, d - 10));
+        v.playbackRate = 1.0;
+        await v.play();
+        return Number(v.currentTime.toFixed(2));
+      })()`, true);
+      detail = { next_src: nextSrc, target_s: item.targetS };
+    }
+    interactiveEventsStream?.write(JSON.stringify({
+      t_ms: Date.now(),
+      elapsed_s: +elapsedS.toFixed(2),
+      action: item.kind,
+      detail,
+      media_time_before: beforeT,
+      media_time_after: afterT,
+    }) + '\n');
+    stallTicks = 0;
+    lastProgressT = -1;
+  }
+
   while (Date.now() - t0 < maxWallMs) {
     if (sampler.resourceStatus().resource_abort) {
       await evaluate(tab, 'document.querySelector("video").pause()');
       break;
     }
+    const elapsedS = (Date.now() - t0) / 1000;
+    if (SOAK_INTERACTIVE_S > 0 && elapsedS >= SOAK_INTERACTIVE_S) {
+      await evaluate(tab, 'document.querySelector("video").pause()');
+      await sleep(1500);
+      break;
+    }
+    while (scheduleCursor < interactiveSchedule.length && elapsedS >= interactiveSchedule[scheduleCursor].atS) {
+      await runInteractiveAction(interactiveSchedule[scheduleCursor], (Date.now() - t0) / 1000);
+      scheduleCursor++;
+    }
     await sleep(1000);
+    loopTicks++;
     const st = await evaluate(tab, `(() => {
       const v = document.querySelector('video');
       const q = v.getVideoPlaybackQuality();
-      return { ct: v.currentTime, ended: v.ended, tf: q.totalVideoFrames, df: q.droppedVideoFrames };
+      return { ct: v.currentTime, paused: v.paused, seeking: v.seeking, ended: v.ended, tf: q.totalVideoFrames, df: q.droppedVideoFrames };
     })()`);
+    playbackTicksStream.write(JSON.stringify({
+      t_ms: Date.now(),
+      media_time: Number(st.ct.toFixed(3)),
+      paused: st.paused,
+      seeking: st.seeking,
+      ended: st.ended,
+      total_frames: st.tf,
+      dropped_frames: st.df,
+    }) + '\n');
+    if (loopTicks % 5 === 0) {
+      await flushClockAnchors();
+    }
     if (st.ended) {
+      if (SOAK_INTERACTIVE_S > 0 && (Date.now() - t0) / 1000 < SOAK_INTERACTIVE_S - 2) {
+        await runInteractiveAction({ kind: 'seek', targetS: 14 }, (Date.now() - t0) / 1000);
+        await evaluate(tab, 'document.querySelector("video").play()', true);
+        continue;
+      }
       if (!SUBTITLES_OFF) {
         const drained = await until(() => {
           if (sampler.resourceStatus().resource_abort) return 'resource_abort';
@@ -714,7 +935,9 @@ try {
       }
       break;
     }
-    if (st.ct <= lastProgressT + 0.05) {
+    if (st.paused || st.seeking) {
+      stallTicks = 0;
+    } else if (st.ct <= lastProgressT + 0.05) {
       stallTicks++;
       if (stallTicks >= 30) throw Error(`Video playback stalled at ${st.ct}s`);
     } else {
@@ -735,8 +958,7 @@ try {
       dropped_frames: q.droppedVideoFrames,
     };
   })()`);
-  const anchors = await evaluate(tab, 'window.__stage8Anchors');
-  for (const anchor of anchors) clockAnchorsStream.write(JSON.stringify(anchor) + '\n');
+  await flushClockAnchors();
   const { data } = await cdp('Page.captureScreenshot', { format: 'png' }, tab.sessionId);
   await writeFile(join(outDir, 'shot_end.png'), Buffer.from(data, 'base64'));
   const samples = await sampler.stop();
@@ -760,11 +982,19 @@ try {
     ...sampler.resourceStatus(),
     lifecycle: SUBTITLES_OFF ? null : summarizeLifecycle(),
     drain_outcome: drain,
-    clock_anchors: anchors.length,
+    clock_anchors: clockAnchorsCount,
   };
   await writeFile(join(outDir, 'chrome_run_summary.json'), JSON.stringify(summary, null, 2) + '\n');
   console.log('STAGE8_CHROME_DONE', JSON.stringify(summary));
-  if (summary.result.resource_abort || !endStats.ended || (MAX_PLAY_S > 0 && endStats.current_time < MAX_PLAY_S - 0.1)) {
+  if (SOAK_INTERACTIVE_S > 0) {
+    if (
+      summary.result.resource_abort ||
+      summary.result.wall_seconds < SOAK_INTERACTIVE_S - 2 ||
+      summary.result.lifecycle?.extension_stopped_with_error
+    ) {
+      process.exitCode = 2;
+    }
+  } else if (summary.result.resource_abort || !endStats.ended || (MAX_PLAY_S > 0 && endStats.current_time < MAX_PLAY_S - 0.1)) {
     process.exitCode = 2;
   }
 } catch (error) {
@@ -782,7 +1012,7 @@ try {
   site.close();
   await Promise.race([serviceClosed, sleep(3000)]);
   const streams = [cdpDiagStream, domEventsStream, clockAnchorsStream, procSamplesStream,
-    lifecycleStream, capturedPcmStream, srvLog].filter(Boolean);
+    lifecycleStream, capturedPcmStream, playbackTicksStream, interactiveEventsStream, srvLog].filter(Boolean);
   await Promise.all(streams.map((stream) => { stream.end(); return once(stream, 'finish'); }));
-  await rm(scratchDir, { recursive: true, force: true });
+  await rm(scratchDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
 }
