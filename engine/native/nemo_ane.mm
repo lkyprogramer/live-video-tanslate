@@ -1301,32 +1301,78 @@ struct NemoAneContext {
     }
 
     MLMultiArray* enc_arr = [out_feat featureValueForName:@"enc_proj"].multiArrayValue;
-    if (!enc_arr) {
+    if (!enc_arr || !enc_arr.dataPointer) {
+      retired.store(true, std::memory_order_release);
+      return false;
+    }
+    const int H = decoder.hidden;
+    if (valid_enc <= 0 || H <= 0 ||
+        enc_arr.shape.count != 3 || enc_arr.strides.count != 3 ||
+        enc_arr.shape[0].integerValue != 1 ||
+        enc_arr.shape[1].integerValue < valid_enc ||
+        enc_arr.shape[2].integerValue != H) {
+      retired.store(true, std::memory_order_release);
+      return false;
+    }
+    const MLMultiArrayDataType dt = enc_arr.dataType;
+    if (dt != MLMultiArrayDataTypeFloat16 && dt != MLMultiArrayDataTypeFloat32) {
+      retired.store(true, std::memory_order_release);
+      return false;
+    }
+    const NSInteger s_0 = enc_arr.strides[0].integerValue;
+    const NSInteger s_t = enc_arr.strides[1].integerValue;
+    const NSInteger s_c = enc_arr.strides[2].integerValue;
+    const NSInteger arr_count = enc_arr.count;
+    if (s_0 <= 0 || s_t <= 0 || s_c <= 0 || arr_count <= 0) {
+      retired.store(true, std::memory_order_release);
+      return false;
+    }
+    const __uint128_t max_off =
+        (__uint128_t)(valid_enc - 1) * (__uint128_t)s_t + (__uint128_t)(H - 1) * (__uint128_t)s_c;
+    const NSInteger backing_cap = std::max(arr_count, s_0);
+    if (max_off >= (__uint128_t)backing_cap || max_off > (__uint128_t)std::numeric_limits<size_t>::max()) {
       retired.store(true, std::memory_order_release);
       return false;
     }
     double t_copy0 = now_ms();
-    const int H = decoder.hidden;
-    out_enc.resize((size_t)valid_enc * H);
-    if (enc_arr.dataType == MLMultiArrayDataTypeFloat16) {
+    out_enc.resize((size_t)valid_enc * (size_t)H);
+    const size_t st_sz = (size_t)s_t;
+    const size_t sc_sz = (size_t)s_c;
+    if (dt == MLMultiArrayDataTypeFloat16) {
       const uint16_t* src = (const uint16_t*)enc_arr.dataPointer;
-      const NSInteger s_t = enc_arr.strides[1].integerValue;
-      const NSInteger s_c = enc_arr.strides[2].integerValue;
       for (int t = 0; t < valid_enc; ++t) {
+        const size_t t_base = (size_t)t * st_sz;
         for (int c = 0; c < H; ++c) {
-          out_enc[(size_t)t * H + c] = fp16_to_f32(src[t * s_t + c * s_c]);
+          float v = fp16_to_f32(src[t_base + (size_t)c * sc_sz]);
+          if (!std::isfinite(v)) {
+            retired.store(true, std::memory_order_release);
+            return false;
+          }
+          out_enc[(size_t)t * (size_t)H + (size_t)c] = v;
         }
       }
     } else {
       const float* src = (const float*)enc_arr.dataPointer;
-      const NSInteger s_t = enc_arr.strides[1].integerValue;
-      const NSInteger s_c = enc_arr.strides[2].integerValue;
       if (s_c == 1 && s_t == H) {
-        std::memcpy(out_enc.data(), src, (size_t)valid_enc * H * sizeof(float));
+        const size_t n = (size_t)valid_enc * (size_t)H;
+        for (size_t idx = 0; idx < n; ++idx) {
+          float v = src[idx];
+          if (!std::isfinite(v)) {
+            retired.store(true, std::memory_order_release);
+            return false;
+          }
+          out_enc[idx] = v;
+        }
       } else {
         for (int t = 0; t < valid_enc; ++t) {
+          const size_t t_base = (size_t)t * st_sz;
           for (int c = 0; c < H; ++c) {
-            out_enc[(size_t)t * H + c] = src[t * s_t + c * s_c];
+            float v = src[t_base + (size_t)c * sc_sz];
+            if (!std::isfinite(v)) {
+              retired.store(true, std::memory_order_release);
+              return false;
+            }
+            out_enc[(size_t)t * (size_t)H + (size_t)c] = v;
           }
         }
       }
@@ -1547,11 +1593,15 @@ void* nemo_ane_create(const char* model_dir, const char* gguf_path, char* err_bu
       }
     }
 
-    // Warmup bucket 0 so ANE is awake and compiled
+    // Warmup S256 and M560 so ANE is awake and both frequent buckets avoid cold first-call spikes.
     std::vector<float> dummy_enc;
     std::memset(ctx->buckets[0].mel_arr.dataPointer, 0, (size_t)ctx->buckets[0].t_mel * 80 * sizeof(float));
     if (!ctx->eval_bucket(ctx->buckets[0], 128, NemoAneContext::subsampled_len(128), dummy_enc, false)) {
-      throw std::runtime_error("Initial ANE warmup failed");
+      throw std::runtime_error("Initial ANE warmup failed (S256)");
+    }
+    std::memset(ctx->buckets[1].mel_arr.dataPointer, 0, (size_t)ctx->buckets[1].t_mel * 80 * sizeof(float));
+    if (!ctx->eval_bucket(ctx->buckets[1], 320, NemoAneContext::subsampled_len(320), dummy_enc, false)) {
+      throw std::runtime_error("Initial ANE warmup failed (M560)");
     }
     double init_ms = now_ms();
     ctx->last_real_use_ms.store(init_ms, std::memory_order_relaxed);

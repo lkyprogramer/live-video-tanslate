@@ -15,7 +15,7 @@ import time
 
 import numpy as np
 
-from .backend import BackendError, Caption, CaptionDelta, CaptionDiscard
+from .backend import BackendError, Caption, CaptionDelta, CaptionDiscard, validate_zh_caption
 from .mt_cache_contract import (
     canonical_messages,
     canonical_prompt_ids,
@@ -1178,6 +1178,33 @@ class _Qwen3Session:
         self._translator._reset_cache()
 
 
+def select_effective_history(
+    prior_history: list[tuple[str, str]],
+    *,
+    max_turns: int,
+    turns_count: int | None = None,
+    last_end_sample: int = 0,
+    start_sample: int | None = None,
+    history_extra_tokens: int = 0,
+    token_budget: int = 420,
+    gap_samples: int = int(12.0 * RATE),
+) -> tuple[list[tuple[str, str]], str]:
+    """Select active history turns identically across preview drafts and final translations."""
+    if max_turns <= 0:
+        return [], "disabled"
+    if (
+        start_sample is not None
+        and last_end_sample > 0
+        and (start_sample - last_end_sample) > gap_samples
+    ):
+        return [], "gap_reset"
+    effective_turns = len(prior_history) if turns_count is None else turns_count
+    if effective_turns >= max_turns or history_extra_tokens > token_budget:
+        keep_n = max(1, max_turns // 2) if max_turns >= 2 else 0
+        return (list(prior_history[-keep_n:]) if keep_n > 0 else []), "rolling_trim"
+    return list(prior_history), "keep"
+
+
 class Qwen3Translator:
     REPETITION_PENALTY = 1.08
     TURN_END_PREFIX = "<|im_end|>\n<|im_start|>user\n请翻译以下日语台词为简体中文：\n"
@@ -1269,6 +1296,86 @@ class Qwen3Translator:
                 if new_off > 0:
                     self._trim_prompt_cache(cache, new_off)
                 self._cache_tokens = []
+
+    def _canonical_history_extra_tokens(self, prior_history: list[tuple[str, str]]) -> int:
+        if not prior_history:
+            return 0
+        with_hist = self._build_canonical_prompt_ids(prior_history, "")
+        without_hist = self._build_canonical_prompt_ids([], "") if with_hist is not None else None
+        if with_hist is not None and without_hist is not None:
+            return max(0, len(with_hist) - len(without_hist))
+        cache = getattr(self, "_prompt_cache", None)
+        if cache:
+            return max(0, int(cache[0].offset) - self._prefix_len)
+        return 0
+
+    def _select_effective_history(
+        self,
+        session,
+        *,
+        start_sample: int | None = None,
+    ) -> tuple[list[tuple[str, str]], str]:
+        if not isinstance(session, _Qwen3Session) or session.max_turns <= 0:
+            return [], "disabled"
+        history = getattr(session, "history", None)
+        prior_history = list(history) if history is not None else []
+        turns_count = len(prior_history) if prior_history else int(getattr(session, "turns", 0))
+        extra_tokens = self._canonical_history_extra_tokens(prior_history)
+        return select_effective_history(
+            prior_history,
+            max_turns=session.max_turns,
+            turns_count=turns_count,
+            last_end_sample=int(getattr(session, "last_end_sample", 0) or 0),
+            start_sample=start_sample,
+            history_extra_tokens=extra_tokens,
+        )
+
+    def _restore_kv_to_checkpoint(self, pre_offset: int, pre_tokens: list[int]) -> None:
+        cache = getattr(self, "_prompt_cache", None)
+        if not cache:
+            return
+        cur_off = int(cache[0].offset)
+        extra = cur_off - pre_offset
+        if extra > 0:
+            self._trim_prompt_cache(cache, extra)
+        elif extra < 0:
+            self._reset_cache()
+            return
+        if int(cache[0].offset) == pre_offset and hasattr(self, "_cache_tokens"):
+            self._cache_tokens = list(pre_tokens)
+        else:
+            self._reset_cache()
+
+    def commit_pending(self, pending=None) -> bool:
+        item = pending if pending is not None else getattr(self, "_pending_commit", None)
+        if pending is None:
+            self._pending_commit = None
+        if not item:
+            return False
+        session = item["session"]
+        if not isinstance(session, _Qwen3Session) or session.max_turns <= 0:
+            return False
+        history = getattr(session, "history", None)
+        if history is not None:
+            session.history = deque(
+                [*item["active_history"], (item["text_ja"], item["text_zh"])],
+                maxlen=max(1, session.max_turns),
+            )
+            session.turns = len(session.history)
+        else:
+            session.turns += 1
+        if item.get("end_sample") is not None:
+            session.last_end_sample = item["end_sample"]
+        return True
+
+    def rollback_pending(self, pending=None) -> None:
+        item = pending if pending is not None else getattr(self, "_pending_commit", None)
+        if pending is None:
+            self._pending_commit = None
+        if not item:
+            return
+        if item.get("keep_kv"):
+            self._restore_kv_to_checkpoint(item["pre_offset"], item["pre_tokens"])
 
     def _build_canonical_prompt_ids(self, history: list[tuple[str, str]], text_ja: str) -> list[int] | None:
         if not hasattr(self.tokenizer, "apply_chat_template"):
@@ -1485,9 +1592,10 @@ class Qwen3Translator:
                 tokens.append(tid)
                 if on_delta is not None and (len(tokens) % 4 == 0 or len(tokens) == 2):
                     partial = self._clean_output(self.tokenizer.decode(tokens))
-                    if partial and len(partial) >= 2 and partial != last_delta and not _KANA.search(partial):
-                        last_delta = partial
-                        on_delta(partial)
+                    valid_partial = validate_zh_caption(partial) if partial else None
+                    if valid_partial and len(valid_partial) >= 2 and valid_partial != last_delta:
+                        last_delta = valid_partial
+                        on_delta(valid_partial)
         except _Cancelled:
             stop_reason = "cancelled"
             return ""
@@ -1499,14 +1607,7 @@ class Qwen3Translator:
             if raised or not keep_kv:
                 self._reset_cache()
             elif stop_reason != "eos":
-                cur_off = int(cache[0].offset)
-                extra = cur_off - pre_offset
-                if extra > 0:
-                    self._trim_prompt_cache(cache, extra)
-                if int(cache[0].offset) == pre_offset and hasattr(self, "_cache_tokens"):
-                    self._cache_tokens = list(pre_tokens)
-                else:
-                    self._reset_cache()
+                self._restore_kv_to_checkpoint(pre_offset, pre_tokens)
             elif canonical_ids is not None and hasattr(self, "_cache_tokens"):
                 reconciled, _note = reconcile_cache_ledger(
                     pre_tokens, feed_list, yielded_all, pre_offset, int(cache[0].offset)
@@ -1528,18 +1629,21 @@ class Qwen3Translator:
                 "cache_offset_before": pre_offset,
                 "cache_offset_after": int(cache[0].offset) if cache else 0,
             }
+            self._last_kv_checkpoint = (pre_offset, list(pre_tokens))
 
         out = self._clean_output(self.tokenizer.decode(tokens))
-        invalid_out = (stop_reason != "eos") or (not out) or bool(_KANA.search(out))
+        valid_out = validate_zh_caption(out) if out else None
+        invalid_out = (stop_reason != "eos") or (valid_out is None)
         if keep_kv and invalid_out and cache:
-            cur_off = int(cache[0].offset)
-            extra = cur_off - pre_offset
-            if extra > 0:
-                self._trim_prompt_cache(cache, extra)
-            if int(cache[0].offset) == pre_offset and hasattr(self, "_cache_tokens"):
-                self._cache_tokens = list(pre_tokens)
+            self._restore_kv_to_checkpoint(pre_offset, pre_tokens)
+
+        if stop_reason == "eos" and valid_out is None:
+            if out and _KANA.search(out):
+                self.last_translate_meta["reject_reason"] = "kana_leak"
+            elif out:
+                self.last_translate_meta["reject_reason"] = "translation_invalid"
             else:
-                self._reset_cache()
+                self.last_translate_meta["reject_reason"] = "empty"
 
         self.last_translate_meta["valid"] = not invalid_out
         self.last_translate_meta["cache_offset_after"] = int(cache[0].offset) if cache else 0
@@ -1557,7 +1661,9 @@ class Qwen3Translator:
         end_sample: int | None = None,
         on_delta=None,
         max_tokens: int = 256,
+        auto_commit: bool = True,
     ):
+        self._pending_commit = None
         if cancel_event is not None and cancel_event.is_set():
             self.last_translate_meta = {
                 "stop_reason": "cancelled",
@@ -1571,35 +1677,19 @@ class Qwen3Translator:
         has_cache = getattr(self, "_prompt_cache", None) is not None
         is_rolling = has_cache and isinstance(session, _Qwen3Session) and session.max_turns > 0
         t_start = time.perf_counter()
+        active_history: list[tuple[str, str]] = []
         if is_rolling:
-            cache_extra = int(self._prompt_cache[0].offset) - self._prefix_len
-            gap_exceeded = (
-                start_sample is not None
-                and session.last_end_sample > 0
-                and (start_sample - session.last_end_sample) > int(12.0 * RATE)
-            )
-            history = getattr(session, "history", None)
-            prior_history = list(history) if history is not None else []
-            if gap_exceeded:
-                self._reset_cache()
-                session.turns = 0
-                if history is not None:
-                    history.clear()
-                active_history: list[tuple[str, str]] = []
+            active_history, hist_reason = self._select_effective_history(session, start_sample=start_sample)
+            if hist_reason == "gap_reset":
                 prompt_suffix = text_ja + self._suffix_tail
-            elif session.turns >= session.max_turns or cache_extra > 420:
-                keep_n = max(1, session.max_turns // 2) if session.max_turns >= 2 else 0
-                active_history = prior_history[-keep_n:] if keep_n > 0 else []
+            elif hist_reason == "rolling_trim":
                 replay_prefix = "".join(
                     f"{h_ja}{self._suffix_tail}{h_zh}{self._next_turn_prefix}"
                     for h_ja, h_zh in active_history
                 )
                 prompt_suffix = replay_prefix + text_ja + self._suffix_tail
             else:
-                if session.turns == 0:
-                    self._reset_cache()
-                active_history = prior_history
-                turn_prefix = self._next_turn_prefix if session.turns > 0 else ""
+                turn_prefix = self._next_turn_prefix if active_history else ""
                 prompt_suffix = turn_prefix + text_ja + self._suffix_tail
 
             canonical_ids = self._build_canonical_prompt_ids(active_history, text_ja)
@@ -1611,32 +1701,7 @@ class Qwen3Translator:
                 canonical_ids=canonical_ids,
                 max_tokens=max_tokens,
             )
-            stop_reason = (getattr(self, "last_translate_meta", {}) or {}).get("stop_reason", "eos")
-            if (
-                raw
-                and stop_reason == "eos"
-                and not (cancel_event is not None and cancel_event.is_set())
-                and not _KANA.search(raw)
-            ):
-                if history is not None:
-                    session.history = deque([*active_history, (text_ja, raw)], maxlen=max(1, session.max_turns))
-                    session.turns = len(session.history)
-                else:
-                    session.turns += 1
-                if end_sample is not None:
-                    session.last_end_sample = end_sample
-            elif active_history and stop_reason in ("cancelled", "length_limit"):
-                # Keep prior committed history untouched when an incomplete turn is aborted/truncated.
-                pass
-            else:
-                if not active_history:
-                    self._reset_cache()
-                    session.turns = 0
-                    if history is not None:
-                        history.clear()
-                elif history is not None:
-                    session.history = deque(active_history, maxlen=max(1, session.max_turns))
-                    session.turns = len(session.history)
+            pre_offset, pre_tokens = getattr(self, "_last_kv_checkpoint", (0, []))
         elif has_cache:
             canonical_ids = self._build_canonical_prompt_ids([], text_ja)
             raw = self._run_cached_prompt(
@@ -1647,6 +1712,7 @@ class Qwen3Translator:
                 canonical_ids=canonical_ids,
                 max_tokens=max_tokens,
             )
+            pre_offset, pre_tokens = getattr(self, "_last_kv_checkpoint", (0, []))
         else:
             prompt_res = self._run_prompt_structured(
                 [
@@ -1657,6 +1723,7 @@ class Qwen3Translator:
                 max_tokens=max_tokens,
             )
             raw = str(prompt_res["text"])
+            valid_raw = validate_zh_caption(raw) if raw else None
             self.last_translate_meta = {
                 "stop_reason": prompt_res["stop_reason"],
                 "eos_seen": bool(prompt_res["eos_seen"]),
@@ -1666,13 +1733,21 @@ class Qwen3Translator:
                 "gen_tokens": int(prompt_res["gen_tokens"]),
                 "latency_ms": float(prompt_res["latency_ms"]),
                 "valid": bool(
-                    raw
+                    valid_raw is not None
                     and prompt_res["eos_seen"]
                     and prompt_res["stop_reason"] == "eos"
-                    and not _KANA.search(raw)
                 ),
             }
+            pre_offset, pre_tokens = 0, []
+
         if cancel_event is not None and cancel_event.is_set():
+            if has_cache:
+                self._restore_kv_to_checkpoint(pre_offset, pre_tokens)
+            self.last_translate_meta = {
+                **getattr(self, "last_translate_meta", {}),
+                "stop_reason": "cancelled",
+                "valid": False,
+            }
             return ""
         parent_meta = dict(getattr(self, "last_translate_meta", None) or {})
         stop_reason = parent_meta.get("stop_reason", "eos")
@@ -1689,7 +1764,8 @@ class Qwen3Translator:
             )
             rep_text = str(rep["text"])
             rep_kana = bool(_KANA.search(rep_text)) if rep_text else False
-            rep_valid = bool(rep_text and rep["eos_seen"] and rep["stop_reason"] == "eos" and not rep_kana)
+            rep_valid_zh = validate_zh_caption(rep_text) if rep_text else None
+            rep_valid = bool(rep_valid_zh is not None and rep["eos_seen"] and rep["stop_reason"] == "eos")
             rep_lat = float(rep["latency_ms"])
             self.last_translate_meta = {
                 **parent_meta,
@@ -1709,10 +1785,56 @@ class Qwen3Translator:
             }
             if rep_kana:
                 self.last_translate_meta["kana_leak"] = True
-            return rep_text if rep_valid else ""
-        return raw
+                self.last_translate_meta["reject_reason"] = "kana_leak"
+            elif rep_text and rep_valid_zh is None:
+                self.last_translate_meta["reject_reason"] = "translation_invalid"
+            if not rep_valid:
+                return ""
+            if is_rolling:
+                pending = {
+                    "session": session,
+                    "active_history": active_history,
+                    "text_ja": text_ja,
+                    "text_zh": rep_valid_zh,
+                    "end_sample": end_sample,
+                    "keep_kv": True,
+                    "pre_offset": pre_offset,
+                    "pre_tokens": pre_tokens,
+                }
+                if auto_commit:
+                    self.commit_pending(pending)
+                else:
+                    self._pending_commit = pending
+            return rep_valid_zh
 
-    def translate_draft(self, session, text_ja: str, *, cancel_event: threading.Event | None = None) -> str:
+        valid_final = validate_zh_caption(raw) if raw else None
+        if stop_reason != "eos" or valid_final is None:
+            return ""
+        if is_rolling:
+            pending = {
+                "session": session,
+                "active_history": active_history,
+                "text_ja": text_ja,
+                "text_zh": valid_final,
+                "end_sample": end_sample,
+                "keep_kv": True,
+                "pre_offset": pre_offset,
+                "pre_tokens": pre_tokens,
+            }
+            if auto_commit:
+                self.commit_pending(pending)
+            else:
+                self._pending_commit = pending
+        return valid_final
+
+    def translate_draft(
+        self,
+        session,
+        text_ja: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        start_sample: int | None = None,
+    ) -> str:
         """Non-mutating KV cache peek for streaming draft previews."""
         if not text_ja or (cancel_event is not None and cancel_event.is_set()):
             return ""
@@ -1720,7 +1842,7 @@ class Qwen3Translator:
         if cache is None:
             return ""
         mx = self._mx
-        prior_history = list(session.history) if isinstance(session, _Qwen3Session) and session.max_turns > 0 else []
+        prior_history, _ = self._select_effective_history(session, start_sample=start_sample)
         canonical_ids = self._build_canonical_prompt_ids(prior_history, text_ja)
         if canonical_ids is not None:
             feed_list, _, _ = self._sync_cache_to_target(canonical_ids)
@@ -1730,6 +1852,11 @@ class Qwen3Translator:
         else:
             base_offset = int(cache[0].offset)
             base_tokens = list(getattr(self, "_cache_tokens", []))
+            turns_count = len(prior_history) if prior_history else int(getattr(session, "turns", 0))
+            if not prior_history and turns_count == 0 and base_offset > self._prefix_len:
+                self._reset_cache()
+                base_offset = int(cache[0].offset)
+                base_tokens = list(getattr(self, "_cache_tokens", []))
             turn_prefix = self._next_turn_prefix if base_offset > self._prefix_len else ""
             suffix_ids = mx.array(
                 self.tokenizer.encode(turn_prefix + text_ja + self._suffix_tail, add_special_tokens=False),
@@ -1772,7 +1899,7 @@ class Qwen3Translator:
         if not hit_eos:
             return ""
         out = self._clean_output(self.tokenizer.decode(tokens))
-        return "" if not out or _KANA.search(out) else out
+        return validate_zh_caption(out) or ""
 
 
 class HyMt3Translator(Qwen3Translator):
@@ -1783,7 +1910,7 @@ class HyMt3Translator(Qwen3Translator):
     EXPECTED_EOS_IDS = frozenset({120020})
     SYSTEM_PROMPT = (
         "你是专业日剧字幕翻译，将日语口语台词译为自然流畅的简体中文。只输出中文译文，不要解释。\n"
-        "规则：1. 严禁保留任何平假名或片假名；2. 忠实保留数字、分数（如「X分のY」译为「Y分之X」）、否定与授受关系；"
+        "规则：1. 严禁保留任何平假名或片假名；2. 忠实保留数字、分数（如「X分のY」译为「X分之Y」）、否定与授受关系；"
         "3. 准确保留引号内的转述原意。"
     )
 
@@ -1997,13 +2124,41 @@ class LocalSession:
         self._active_draft_cancel = ev
         return self._draft_gen, ev
 
+    async def _finalize_pending_mt(self, commit: bool) -> None:
+        tr = self.backend.translator
+        fn = getattr(tr, "commit_pending" if commit else "rollback_pending", None)
+        if not callable(fn):
+            return
+        mt_pool = getattr(self.backend, "mt_pool", None)
+        gpu_lock = getattr(self.backend, "_gpu_fallback_lock", None) if self._use_ane_parallel else None
+
+        def _run():
+            with (gpu_lock if gpu_lock is not None else nullcontext()):
+                fn()
+
+        if mt_pool is not None:
+            try:
+                await asyncio.get_running_loop().run_in_executor(mt_pool, _run)
+                return
+            except RuntimeError:
+                pass
+        _run()
+
     async def _emit_mt_result(self, segment: RecognizedSegment, translated: str) -> None:
         if self.cancelled.is_set():
+            await self._finalize_pending_mt(commit=False)
             return
         self._preview_emitted = False
         if translated:
-            await self.emit(Caption(segment.start_sample, segment.end_sample, translated, segment.segment_id))
+            accepted = await self.emit(
+                Caption(segment.start_sample, segment.end_sample, translated, segment.segment_id)
+            )
+            if accepted is False:
+                await self._finalize_pending_mt(commit=False)
+            else:
+                await self._finalize_pending_mt(commit=True)
         else:
+            await self._finalize_pending_mt(commit=False)
             await self.emit(
                 CaptionDiscard(
                     segment.start_sample,
@@ -2148,17 +2303,30 @@ class LocalSession:
             on_delta = lambda partial: None if self.cancelled.is_set() else loop.call_soon_threadsafe(
                 self._schedule_delta, segment, partial
             )
+        supports_deferred = callable(getattr(self.backend.translator, "commit_pending", None))
         gpu_lock = getattr(self.backend, "_gpu_fallback_lock", None) if self._use_ane_parallel else None
         with (gpu_lock if gpu_lock is not None else nullcontext()):
-            text = _call_with_cancel(
-                self.backend.translator.translate,
-                self.translation,
-                segment.text_ja,
-                cancel_event=self.cancelled,
-                start_sample=segment.start_sample,
-                end_sample=segment.end_sample,
-                on_delta=on_delta,
-            )
+            if supports_deferred:
+                text = _call_with_cancel(
+                    self.backend.translator.translate,
+                    self.translation,
+                    segment.text_ja,
+                    cancel_event=self.cancelled,
+                    start_sample=segment.start_sample,
+                    end_sample=segment.end_sample,
+                    on_delta=on_delta,
+                    auto_commit=False,
+                )
+            else:
+                text = _call_with_cancel(
+                    self.backend.translator.translate,
+                    self.translation,
+                    segment.text_ja,
+                    cancel_event=self.cancelled,
+                    start_sample=segment.start_sample,
+                    end_sample=segment.end_sample,
+                    on_delta=on_delta,
+                )
         mt_meta = getattr(self.backend.translator, "last_translate_meta", None)
         is_invalid = isinstance(mt_meta, dict) and (
             mt_meta.get("stop_reason") in ("length_limit", "cancelled", "error")
@@ -2168,18 +2336,22 @@ class LocalSession:
             extra = (
                 {
                     k: mt_meta[k]
-                    for k in ("stop_reason", "reused_tokens", "fed_tokens", "gen_tokens", "valid")
+                    for k in ("stop_reason", "reused_tokens", "fed_tokens", "gen_tokens", "valid", "reject_reason")
                     if k in mt_meta
                 }
                 if isinstance(mt_meta, dict)
                 else {}
             )
             if is_invalid:
-                extra["dropped_reason"] = str(mt_meta.get("stop_reason") or "invalid")
+                extra["dropped_reason"] = str(
+                    mt_meta.get("reject_reason") or mt_meta.get("stop_reason") or "invalid"
+                )
             self.record("mt_end", text_zh=text, **vars(segment), **extra)
         if is_invalid:
             if isinstance(mt_meta, dict) and mt_meta.get("kana_leak"):
                 self._last_mt_drop_reason = "kana_leak"
+            elif isinstance(mt_meta, dict) and mt_meta.get("reject_reason"):
+                self._last_mt_drop_reason = str(mt_meta["reject_reason"])
             elif isinstance(mt_meta, dict) and not text and mt_meta.get("stop_reason") == "eos":
                 self._last_mt_drop_reason = "empty"
             else:
@@ -2339,13 +2511,14 @@ class LocalSession:
             loop = asyncio.get_running_loop()
             gpu_lock = getattr(self.backend, "_gpu_fallback_lock", None)
 
-            def _draft_mt(ja: str, ev: threading.Event):
+            def _draft_mt(ja: str, ev: threading.Event, start_s: int):
                 with (gpu_lock if gpu_lock is not None else nullcontext()):
                     return _call_with_cancel(
                         self.backend.translator.translate_draft,
                         self.translation,
                         ja,
                         cancel_event=ev,
+                        start_sample=start_s,
                     )
 
             while not self.cancelled.is_set():
@@ -2371,7 +2544,9 @@ class LocalSession:
                         or self._mt_queue
                     ):
                         continue
-                    self.mt_work = loop.run_in_executor(self.backend.mt_pool, _draft_mt, draft_ja, draft_cancel)
+                    self.mt_work = loop.run_in_executor(
+                        self.backend.mt_pool, _draft_mt, draft_ja, draft_cancel, snap.start_sample
+                    )
                     draft_zh = await asyncio.shield(self.mt_work)
                     if (
                         not self.cancelled.is_set()
@@ -2498,11 +2673,12 @@ class LocalSession:
                         continue
                     self.mt_work = loop.run_in_executor(
                         self.backend.mt_pool,
-                        lambda ja=draft_ja, ev=draft_cancel: _call_with_cancel(
+                        lambda ja=draft_ja, ev=draft_cancel, st_s=snap.start_sample: _call_with_cancel(
                             self.backend.translator.translate_draft,
                             self.translation,
                             ja,
                             cancel_event=ev,
+                            start_sample=st_s,
                         ),
                     )
                     draft_zh = await asyncio.shield(self.mt_work)
@@ -2680,11 +2856,17 @@ class LocalSession:
         if self._delta_tasks:
             await asyncio.gather(*list(self._delta_tasks), return_exceptions=True)
         # Close translation session strictly after in-flight mt_work finishes to prevent KV cache races.
+        def _cleanup_translation():
+            rollback_fn = getattr(self.backend.translator, "rollback_pending", None)
+            if callable(rollback_fn):
+                rollback_fn()
+            self.translation.close()
+
         mt_pool = getattr(self.backend, "mt_pool", None)
         if mt_pool is not None:
             try:
-                await asyncio.get_running_loop().run_in_executor(mt_pool, self.translation.close)
+                await asyncio.get_running_loop().run_in_executor(mt_pool, _cleanup_translation)
             except RuntimeError:
-                self.translation.close()
+                _cleanup_translation()
         else:
-            self.translation.close()
+            _cleanup_translation()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -146,6 +147,84 @@ def test_asr_cli_rejects_manifest_mismatch(tmp_path):
         text=True,
     )
     assert proc.returncode == 2
+
+
+def test_asr_runner_rejects_missing_nan_and_negative_timings_and_cli_requires_flag(tmp_path):
+    from p0.stage8_eval.bench_asr import run_asr_units
+
+    class FlakyTimingAsr:
+        def transcribe(self, pcm_f32, span: AudioSpan, options: dict) -> ASRHypothesis:
+            if span.target_start == 0:
+                return ASRHypothesis(span, "はい。", "stub-asr", "v1", [], {}, [])
+            if span.target_start == 16000:
+                return ASRHypothesis(span, "うん。", "stub-asr", "v1", [], {"total_ms": float("nan")}, [])
+            if span.target_start == 32000:
+                return ASRHypothesis(span, "", "stub-asr", "v1", [], {"total_ms": 10.0}, ["timeout"])
+            return ASRHypothesis(span, "了解。", "stub-asr", "v1", [], {"total_ms": 25.0}, [])
+
+    pcm = np.zeros(64000, dtype=np.float32)
+    units = [
+        {"unit_id": "u1", "start_sample": 0, "end_sample": 16000, "reference_ja": "はい。"},
+        {"unit_id": "u2", "start_sample": 16000, "end_sample": 32000, "reference_ja": "うん。"},
+        {"unit_id": "u3", "start_sample": 32000, "end_sample": 48000, "reference_ja": "えっ。"},
+        {"unit_id": "u4", "start_sample": 48000, "end_sample": 64000, "reference_ja": "了解。"},
+    ]
+    res = run_asr_units(FlakyTimingAsr(), pcm, units)
+    assert res["summary"]["missing_timing_count"] == 2
+    assert res["summary"]["latency_complete"] is False
+    assert res["summary"]["latency_p50_ms"] is None
+    assert res["summary"]["latency_p95_ms"] is None
+    assert res["summary"]["failed_unit_count"] == 3
+    assert res["summary"]["error_flags_count"]["timing_missing"] == 2
+    assert res["summary"]["error_flags_count"]["timeout"] == 1
+    assert res["summary"]["latency_ok_p50_ms"] == 25.0
+    assert res["summary"]["cer_v2"]["N"] == 8  # full denominator preserved
+    assert res["rows"][0]["total_ms"] is None
+    assert res["rows"][1]["total_ms"] is None
+
+    # bench_asr CLI must reject bare invocation without --validate-only even when manifest matches
+    manifest_p = tmp_path / "m_ok.json"
+    out_dir = tmp_path / "o_ok"
+    manifest_p.write_text(
+        json.dumps({"arm": {"arm_id": "asr-b0"}, "execution": {"output_dir": str(out_dir)}}),
+        encoding="utf-8",
+    )
+    wt_root = Path(__file__).resolve().parents[3]
+    proc_no_flag = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "p0.stage8_eval.bench_asr",
+            "--manifest",
+            str(manifest_p),
+            "--arm",
+            "asr-b0",
+            "--out",
+            str(out_dir),
+        ],
+        cwd=wt_root,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_no_flag.returncode == 2
+    proc_with_flag = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "p0.stage8_eval.bench_asr",
+            "--manifest",
+            str(manifest_p),
+            "--arm",
+            "asr-b0",
+            "--out",
+            str(out_dir),
+            "--validate-only",
+        ],
+        cwd=wt_root,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_with_flag.returncode == 0
 
 
 def test_b4b_diag_parity_nbest_and_beam_helpers():

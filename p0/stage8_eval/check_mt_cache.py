@@ -1,4 +1,4 @@
-"""T2 real-model cache parity audit against local Qwen3-4B-Instruct-2507-4bit."""
+"""T2 real-model cache parity audit against local Qwen3-4B or Hy-MT3-1.8B translators."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import importlib
 import importlib.metadata as md
 import json
 from pathlib import Path
-import re
 import sys
 import threading
 from typing import Any
@@ -18,7 +17,12 @@ import numpy as np
 
 from p0.stage8_eval.contracts import REPO_ROOT, load_manifest
 from p0.stage8_eval.preflight import preflight
-from subtitle_service.local_pipeline import Qwen3Translator, RATE
+from subtitle_service.local_pipeline import (
+    HyMt3Translator,
+    Qwen3Translator,
+    RATE,
+    select_effective_history,
+)
 from subtitle_service.mt_cache_contract import (
     CacheAudit,
     canonical_messages,
@@ -34,10 +38,17 @@ def _compare_logits(
 ) -> tuple[float | None, float | None, bool | None]:
     if cached_lp is None or fresh_lp is None:
         return None, None, None
-    diff = np.abs(cached_lp.astype(np.float32) - fresh_lp.astype(np.float32))
-    max_diff = float(np.max(diff))
-    rms_diff = float(np.sqrt(np.mean(diff * diff)))
-    top1 = int(np.argmax(cached_lp)) == int(np.argmax(fresh_lp))
+    c = cached_lp.astype(np.float32)
+    f = fresh_lp.astype(np.float32)
+    finite = np.isfinite(c) & np.isfinite(f)
+    if np.any(finite):
+        diff = np.abs(c[finite] - f[finite])
+        max_diff = float(np.max(diff))
+        rms_diff = float(np.sqrt(np.mean(diff * diff)))
+    else:
+        max_diff = 0.0
+        rms_diff = 0.0
+    top1 = int(np.argmax(c)) == int(np.argmax(f))
     return round(max_diff, 6), round(rms_diff, 6), bool(top1)
 
 
@@ -92,10 +103,40 @@ def _resolve_mt_snapshot(manifest: dict[str, Any]) -> Path:
     raise FileNotFoundError(f"Unable to locate MT snapshot from manifest mt role {mt_key!r}")
 
 
-def run_cache_audit(manifest: dict[str, Any], *, snapshot_dir: Path | None = None) -> dict[str, Any]:
+def _resolve_translator_kind(
+    manifest: dict[str, Any],
+    snap: Path,
+    requested: str = "auto",
+) -> str:
+    if requested in ("hy_mt3", "qwen3"):
+        return requested
+    roles = manifest.get("roles") or {}
+    mt_key = str(roles.get("mt") or "")
+    matched = next(
+        (m for m in (manifest.get("models") or []) if m.get("key") == mt_key),
+        {},
+    )
+    probe = f"{mt_key} {matched.get('repository', '')} {snap}".lower()
+    stop_ids = [int(x) for x in (matched.get("stop_ids") or [])]
+    if "hy-mt3" in probe or "hy_mt3" in probe or stop_ids == [120020]:
+        return "hy_mt3"
+    return "qwen3"
+
+
+def run_cache_audit(
+    manifest: dict[str, Any],
+    *,
+    snapshot_dir: Path | None = None,
+    translator: str = "auto",
+) -> dict[str, Any]:
     snap = snapshot_dir or _resolve_mt_snapshot(manifest)
     ctx_turns = int(((manifest.get("arm") or {}).get("parameters") or {}).get("context_turns", 4))
-    tr = Qwen3Translator(snap, context_turns=ctx_turns)
+    tr_kind = _resolve_translator_kind(manifest, snap, requested=translator)
+    translator_cls = HyMt3Translator if tr_kind == "hy_mt3" else Qwen3Translator
+    tr = translator_cls(snap, context_turns=ctx_turns)
+    if tr_kind == "hy_mt3":
+        assert tr._eos_ids == {120020}, f"Expected Hy-MT3 EOS {{120020}}, got {tr._eos_ids}"
+        assert float(tr.REPETITION_PENALTY) == 1.05
     mx = tr._mx
 
     # Wrap _generate_step temporarily to record exact pre-step fed tokens and first-token logprobs
@@ -140,19 +181,15 @@ def run_cache_audit(manifest: dict[str, Any], *, snapshot_dir: Path | None = Non
         if expected_history_override is not None:
             hist_snapshot = list(expected_history_override)
         else:
-            cache_extra = int(tr._prompt_cache[0].offset) - tr._prefix_len
-            gap_exceeded = (
-                start_sample is not None
-                and sess.last_end_sample > 0
-                and (start_sample - sess.last_end_sample) > int(12.0 * RATE)
+            prior = list(sess.history)
+            hist_snapshot, _ = select_effective_history(
+                prior,
+                max_turns=sess.max_turns,
+                turns_count=sess.turns,
+                last_end_sample=sess.last_end_sample,
+                start_sample=start_sample,
+                history_extra_tokens=tr._canonical_history_extra_tokens(prior),
             )
-            if gap_exceeded:
-                hist_snapshot = []
-            elif sess.turns >= sess.max_turns or cache_extra > 420:
-                keep_n = max(1, sess.max_turns // 2) if sess.max_turns >= 2 else 0
-                hist_snapshot = list(sess.history)[-keep_n:] if keep_n > 0 else []
-            else:
-                hist_snapshot = list(sess.history)
         expected_ids = canonical_prompt_ids(
             tr.tokenizer,
             canonical_messages(tr.SYSTEM_PROMPT, hist_snapshot, text_ja),
@@ -219,7 +256,7 @@ def run_cache_audit(manifest: dict[str, Any], *, snapshot_dir: Path | None = Non
         elif max_tokens <= 8:
             ok = ids_match and ledger_synced and stop_reason == "length_limit" and fresh_stop == "length_limit"
         else:
-            ok = ids_match and ledger_synced and (top1 is True or top1 is None) and text_match
+            ok = ids_match and ledger_synced and (top1 is True) and text_match
         audits.append(
             CacheAudit(
                 case_id=case_id,
@@ -332,10 +369,10 @@ def run_cache_audit(manifest: dict[str, Any], *, snapshot_dir: Path | None = Non
         notes="15s audio gap must reset session KV cleanly",
     )
 
-    # Case 14: Force cache_extra > 420 token threshold replay (without hitting max_turns first)
+    # Case 14: Force canonical history_extra_tokens > 420 threshold replay (without hitting max_turns first)
     sess_long = tr.new_session()
-    sess_long.max_turns = 8
-    sess_long.history = deque(maxlen=8)
+    sess_long.max_turns = 10
+    sess_long.history = deque(maxlen=10)
     long_lines = [
         "昨日の夜遅くまで友達と駅前の居酒屋で昔の同級生の話をしていたら終電を逃してしまったんだよ。",
         "それで仕方なく歩いて帰ろうと思ったんだけど雨が急に降ってきてコンビニで傘を買うことになったんだ。",
@@ -344,16 +381,45 @@ def run_cache_audit(manifest: dict[str, Any], *, snapshot_dir: Path | None = Non
         "電車も動いていなかったからタクシーを呼んだんだけど道路が工事中で大回りになって料金が二倍もかかったよ。",
         "やっとの思いで家に着いたのは朝の四時頃で、そのままシャワーも浴びずにベッドに倒れ込んだんだ。",
         "だから今日は朝からずっと眠くて仕事に全然集中できないんだよね。",
+        "昼休みになったら少しだけでも机に伏せて仮眠を取らないと午後の会議が乗り切れそうにないよ。",
     ]
     idx = 0
-    while (int(tr._prompt_cache[0].offset) - tr._prefix_len) <= 420 and idx < len(long_lines) - 1:
+    while tr._canonical_history_extra_tokens(list(sess_long.history)) <= 420 and idx < len(long_lines) - 1:
         idx += 1
         tr.translate(sess_long, long_lines[idx - 1], start_sample=idx * 40000, end_sample=(idx + 1) * 40000)
-    extra_before = int(tr._prompt_cache[0].offset) - tr._prefix_len
-    assert extra_before > 420, f"expected cache_extra > 420, got {extra_before}"
+    extra_before = tr._canonical_history_extra_tokens(list(sess_long.history))
+    assert extra_before > 420, f"expected history_extra_tokens > 420, got {extra_before}"
     assert sess_long.turns < sess_long.max_turns
     keep_n_long = max(1, sess_long.max_turns // 2)
     kept_long = list(sess_long.history)[-keep_n_long:]
+    # Case 18: Running translate_draft right before token-budget final must NOT prevent budget rolling
+    draft_budget_ja = "本当にお疲れ様。"
+    expected_draft_budget = canonical_prompt_ids(
+        tr.tokenizer,
+        canonical_messages(tr.SYSTEM_PROMPT, kept_long, draft_budget_ja),
+    )
+    capture.clear()
+    _ = tr.translate_draft(sess_long, draft_budget_ja, start_sample=(idx + 1) * 40000)
+    actual_draft_budget = capture.get("actual_prompt_ids", [])
+    div_draft_budget = first_token_divergence(expected_draft_budget, actual_draft_budget)
+    audits.append(
+        CacheAudit(
+            case_id="18_token_budget_draft_no_corrupt",
+            expected_ids_hash=token_ids_sha256(expected_draft_budget),
+            actual_ids_hash=token_ids_sha256(actual_draft_budget),
+            expected_offset=len(expected_draft_budget),
+            actual_offset=int(capture.get("actual_offset_before_gen", -1)),
+            stop_reason="draft_eos_or_empty",
+            first_divergence=div_draft_budget,
+            parity_pass=bool(
+                div_draft_budget is None
+                and len(tr._cache_tokens) == int(tr._prompt_cache[0].offset)
+                and tr._canonical_history_extra_tokens(list(sess_long.history)) == extra_before
+            ),
+            notes="draft at >420 token budget must match rolled kept_long and preserve canonical budget",
+        )
+    )
+
     capture.clear()
     expected_long = canonical_prompt_ids(
         tr.tokenizer,
@@ -375,13 +441,82 @@ def run_cache_audit(manifest: dict[str, Any], *, snapshot_dir: Path | None = Non
             actual_offset=int(capture.get("actual_offset_before_gen", -1)),
             stop_reason=str((tr.last_translate_meta or {}).get("stop_reason", "")),
             first_divergence=div_long,
-            parity_pass=bool(div_long is None and (top1 is True or top1 is None) and cached_long_txt == fresh_long_txt),
+            parity_pass=bool(
+                div_long is None
+                and len(tr._cache_tokens) == int(tr._prompt_cache[0].offset)
+                and (top1 is True)
+                and cached_long_txt == fresh_long_txt
+            ),
             cached_text=cached_long_txt,
             fresh_text=fresh_long_txt,
             max_logit_diff=max_ld,
             rms_logit_diff=rms_ld,
             top1_match=top1,
-            notes=f"cache_extra_before={extra_before},turns_before={sess_long.turns}",
+            notes=f"history_extra_before={extra_before},turns_before={sess_long.turns}",
+        )
+    )
+
+    # Case 16 & 17: W1 unified history selection across preview draft and final (gap_reset & 4->2 roll)
+    sess_w1 = tr.new_session()
+    tr.translate(sess_w1, "おはよう。", start_sample=0, end_sample=16000)
+    tr.translate(sess_w1, "いい天気ですね。", start_sample=16000, end_sample=32000)
+    hist_before_gap = list(sess_w1.history)
+    gap_start = 32000 + 15 * RATE
+    expected_gap_draft = canonical_prompt_ids(
+        tr.tokenizer,
+        canonical_messages(tr.SYSTEM_PROMPT, [], "こんにちは。"),
+    )
+    capture.clear()
+    _ = tr.translate_draft(sess_w1, "こんにちは。", start_sample=gap_start)
+    actual_gap_draft = capture.get("actual_prompt_ids", [])
+    div_gap_draft = first_token_divergence(expected_gap_draft, actual_gap_draft)
+    audits.append(
+        CacheAudit(
+            case_id="16_gap_12s_draft_matches_final",
+            expected_ids_hash=token_ids_sha256(expected_gap_draft),
+            actual_ids_hash=token_ids_sha256(actual_gap_draft),
+            expected_offset=len(expected_gap_draft),
+            actual_offset=int(capture.get("actual_offset_before_gen", -1)),
+            stop_reason="draft_gap_reset",
+            first_divergence=div_gap_draft,
+            parity_pass=bool(
+                div_gap_draft is None
+                and list(sess_w1.history) == hist_before_gap
+                and len(tr._cache_tokens) == int(tr._prompt_cache[0].offset)
+            ),
+            notes=">12s gap draft must clear effective history before final arrives",
+        )
+    )
+
+    sess_roll = tr.new_session()
+    for step_i, line_ja in enumerate(("一句目。", "二句目。", "三句目。", "四句目。"), start=1):
+        tr.translate(sess_roll, line_ja, start_sample=step_i * 16000, end_sample=(step_i + 1) * 16000)
+    assert len(sess_roll.history) == sess_roll.max_turns
+    kept_roll = list(sess_roll.history)[-max(1, sess_roll.max_turns // 2):]
+    draft_roll_ja = "五句目の草稿。"
+    expected_roll_draft = canonical_prompt_ids(
+        tr.tokenizer,
+        canonical_messages(tr.SYSTEM_PROMPT, kept_roll, draft_roll_ja),
+    )
+    capture.clear()
+    _ = tr.translate_draft(sess_roll, draft_roll_ja, start_sample=5 * 16000)
+    actual_roll_draft = capture.get("actual_prompt_ids", [])
+    div_roll_draft = first_token_divergence(expected_roll_draft, actual_roll_draft)
+    audits.append(
+        CacheAudit(
+            case_id="17_rolling_4to2_draft_matches_final",
+            expected_ids_hash=token_ids_sha256(expected_roll_draft),
+            actual_ids_hash=token_ids_sha256(actual_roll_draft),
+            expected_offset=len(expected_roll_draft),
+            actual_offset=int(capture.get("actual_offset_before_gen", -1)),
+            stop_reason="draft_rolling_trim",
+            first_divergence=div_roll_draft,
+            parity_pass=bool(
+                div_roll_draft is None
+                and len(sess_roll.history) == sess_roll.max_turns
+                and len(tr._cache_tokens) == int(tr._prompt_cache[0].offset)
+            ),
+            notes="4->2 rolling draft must use rolled 2-turn history matching final",
         )
     )
 
@@ -406,7 +541,7 @@ def run_cache_audit(manifest: dict[str, Any], *, snapshot_dir: Path | None = Non
             actual_offset=int(capture.get("actual_offset_before_gen", -1)),
             stop_reason=str((tr.last_translate_meta or {}).get("stop_reason", "")),
             first_divergence=div_seek,
-            parity_pass=bool(div_seek is None and (top1_s is True or top1_s is None) and cached_seek == fresh_seek),
+            parity_pass=bool(div_seek is None and (top1_s is True) and cached_seek == fresh_seek),
             cached_text=cached_seek,
             fresh_text=fresh_seek,
             max_logit_diff=max_ld_s,
@@ -422,6 +557,9 @@ def run_cache_audit(manifest: dict[str, Any], *, snapshot_dir: Path | None = Non
     all_pass = all(a.parity_pass for a in audits)
     return {
         "schema_version": "stage8-mt-cache-audit-v1",
+        "translator_class": translator_cls.__name__,
+        "eos_ids": sorted(int(x) for x in tr._eos_ids),
+        "repetition_penalty": float(tr.REPETITION_PENALTY),
         "model_snapshot": str(snap),
         "runtime": {
             "mlx": md.version("mlx"),
@@ -446,9 +584,10 @@ def run_cache_audit(manifest: dict[str, Any], *, snapshot_dir: Path | None = Non
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="T2 Real Qwen3 KV cache equivalence audit")
+    parser = argparse.ArgumentParser(description="T2 Real Qwen3 / Hy-MT3 KV cache equivalence audit")
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--translator", choices=("auto", "hy_mt3", "qwen3"), default="auto")
     args = parser.parse_args(argv)
 
     manifest = load_manifest(args.manifest)
@@ -458,13 +597,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     args.out.mkdir(parents=True, exist_ok=True)
-    report = run_cache_audit(manifest)
+    report = run_cache_audit(manifest, translator=args.translator)
     out_file = args.out / "cache_audit.json"
     out_file.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     sys.stdout.write(
         json.dumps(
             {
                 "overall_status": report["overall_status"],
+                "translator_class": report["translator_class"],
+                "eos_ids": report["eos_ids"],
                 "passed_cases": report["passed_cases"],
                 "total_cases": report["total_cases"],
                 "all_ids_exact": report["all_ids_exact"],

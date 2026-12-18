@@ -350,3 +350,129 @@ def test_non_lookahead_generator_ledger_reconciliation():
     out2 = tr.translate(sess, "B")
     expected_p2 = canonical_prompt_ids(tok, canonical_messages(tr.SYSTEM_PROMPT, [("A", out1)], "B"))
     assert backing == expected_p2 + tok.encode(out2, add_special_tokens=False)
+
+
+def test_draft_and_final_share_gap_reset_and_rolling_history():
+    from subtitle_service.mt_cache_contract import canonical_messages, canonical_prompt_ids
+
+    tr, tok, backing, _ = _build_fake_translator(context_turns=4)
+    sess = tr.new_session()
+    seen_draft_prompts: list[list[int]] = []
+    orig_step = tr._generate_step
+
+    def spy_step(prompt_ids, model, *, prompt_cache=None, **kwargs):
+        feed = [int(x) for x in prompt_ids.tolist()] if hasattr(prompt_ids, "tolist") else [int(x) for x in prompt_ids]
+        pre = list(backing) if prompt_cache is not None else []
+        seen_draft_prompts.append(pre + feed)
+        yield from orig_step(prompt_ids, model, prompt_cache=prompt_cache, **kwargs)
+
+    tr._generate_step = spy_step
+    outs = [tr.translate(sess, f"台詞{i}", start_sample=i * 16000, end_sample=(i + 1) * 16000) for i in range(1, 5)]
+    assert len(sess.history) == 4
+    snapshot_before_draft = list(backing)
+
+    # At turns==max_turns (4), translate_draft must select rolled 2-turn history (3, 4), matching final
+    seen_draft_prompts.clear()
+    draft_roll = tr.translate_draft(sess, "草稿五", start_sample=5 * 16000)
+    assert draft_roll
+    expected_draft_roll = canonical_prompt_ids(
+        tok, canonical_messages(tr.SYSTEM_PROMPT, [(f"台詞{i}", outs[i - 1]) for i in (3, 4)], "草稿五")
+    )
+    assert seen_draft_prompts[-1] == expected_draft_roll
+    assert len(sess.history) == 4  # draft must NOT mutate formal history
+
+    # Across >12s silence gap, translate_draft with start_sample must use empty history
+    seen_draft_prompts.clear()
+    gap_start = 5 * 16000 + 15 * lp.RATE
+    draft_gap = tr.translate_draft(sess, "空白後草稿", start_sample=gap_start)
+    assert draft_gap
+    expected_draft_gap = canonical_prompt_ids(tok, canonical_messages(tr.SYSTEM_PROMPT, [], "空白後草稿"))
+    assert seen_draft_prompts[-1] == expected_draft_gap
+    assert len(sess.history) == 4  # still untouched until final accepts
+
+    # Final at the same gap uses the exact same empty history and commits
+    out_gap = tr.translate(sess, "空白後終稿", start_sample=gap_start, end_sample=gap_start + 16000)
+    assert [(s, z) for s, z in sess.history] == [("空白後終稿", out_gap)]
+    assert backing == canonical_prompt_ids(tok, canonical_messages(tr.SYSTEM_PROMPT, [], "空白後終稿")) + tok.encode(out_gap, add_special_tokens=False) + [EOS_ID]
+    assert snapshot_before_draft != backing
+
+
+def test_draft_presync_trim_does_not_shrink_canonical_token_budget():
+    from subtitle_service.mt_cache_contract import canonical_messages, canonical_prompt_ids
+
+    tr, tok, backing, _ = _build_fake_translator(context_turns=8)
+    sess = tr.new_session()
+    long_turns = []
+    # Note: ChatTemplateFakeTokenizer is char-level, so ~150 chars/turn exceeds 420 tokens cleanly in 3 turns.
+    for i in range(1, 4):
+        src = f"長い台詞{i}：" + ("あ" * 140)
+        zh = tr.translate(sess, src, start_sample=i * 16000, end_sample=(i + 1) * 16000)
+        long_turns.append((src, zh))
+    assert sess.turns == 3 < sess.max_turns
+    extra_toks = tr._canonical_history_extra_tokens(list(sess.history))
+    assert extra_toks > 420
+
+    # A >12s-gap draft trims the live KV cache down to prefix_len
+    _ = tr.translate_draft(sess, "空白草稿", start_sample=4 * 16000 + 15 * lp.RATE)
+    assert int(tr._prompt_cache[0].offset) == tr._prefix_len
+    # Canonical history token budget is unchanged, so a subsequent non-gap final STILL triggers 8->4 roll
+    # (here len(history)==3 -> keep_n = 4, keeps all 3; verify with max_turns=4 where keep_n=2!)
+    tr4, tok4, _, _ = _build_fake_translator(context_turns=4)
+    sess4 = tr4.new_session()
+    for i in range(1, 4):
+        src = f"長台詞{i}：" + ("あ" * 140)
+        tr4.translate(sess4, src, start_sample=i * 16000, end_sample=(i + 1) * 16000)
+    assert sess4.turns == 3 < 4
+    assert tr4._canonical_history_extra_tokens(list(sess4.history)) > 420
+    _ = tr4.translate_draft(sess4, "空白草稿", start_sample=4 * 16000 + 15 * lp.RATE)
+    assert int(tr4._prompt_cache[0].offset) == tr4._prefix_len
+    kept2 = list(sess4.history)[-2:]
+    out_next = tr4.translate(sess4, "続行終稿", start_sample=4 * 16000, end_sample=5 * 16000)
+    expected_next = canonical_prompt_ids(tok4, canonical_messages(tr4.SYSTEM_PROMPT, kept2, "続行終稿"))
+    assert tr4._cache_tokens == expected_next + tok4.encode(out_next, add_special_tokens=False) + [EOS_ID]
+
+
+def test_invalid_zh_eos_and_deferred_commit_rollback():
+    tr, _, backing, _ = _build_fake_translator(
+        context_turns=4,
+        outputs_by_input={
+            "一句": "第一句。",
+            "ジュアル": "Juar",
+            "オーケー": "OK！",
+            "プレース": "前文<｜hy_place▁holder▁no▁2｜>",
+            "正常": "正常中文。",
+        },
+    )
+    sess = tr.new_session()
+    assert tr.translate(sess, "一句", start_sample=0, end_sample=16000) == "第一句。"
+    snap_offset = len(backing)
+
+    # Non-Han / placeholder EOS outputs must NOT enter history or pollute KV
+    for bad_ja in ("ジュアル", "オーケー", "プレース"):
+        assert tr.translate(sess, bad_ja, start_sample=16000, end_sample=32000) == ""
+        assert tr.last_translate_meta["valid"] is False
+        assert tr.last_translate_meta["reject_reason"] == "translation_invalid"
+        assert [(s, z) for s, z in sess.history] == [("一句", "第一句。")]
+        assert sess.last_end_sample == 16000
+        assert len(backing) == snap_offset
+
+    # Deferred commit (auto_commit=False): staged result stays out of history until commit_pending()
+    staged = tr.translate(sess, "正常", start_sample=16000, end_sample=32000, auto_commit=False)
+    assert staged == "正常中文。"
+    assert [(s, z) for s, z in sess.history] == [("一句", "第一句。")]
+    assert sess.last_end_sample == 16000
+    tr.rollback_pending()
+    assert [(s, z) for s, z in sess.history] == [("一句", "第一句。")]
+    assert len(backing) == snap_offset
+
+    # Re-run and explicitly commit
+    staged2 = tr.translate(sess, "正常", start_sample=16000, end_sample=32000, auto_commit=False)
+    assert staged2 == "正常中文。"
+    assert tr.commit_pending() is True
+    assert [(s, z) for s, z in sess.history] == [("一句", "第一句。"), ("正常", "正常中文。")]
+    assert sess.last_end_sample == 32000
+
+
+def test_hymt3_fraction_prompt_direction():
+    assert "「X分のY」译为「X分之Y」" in lp.HyMt3Translator.SYSTEM_PROMPT
+    assert "Y分之X" not in lp.HyMt3Translator.SYSTEM_PROMPT

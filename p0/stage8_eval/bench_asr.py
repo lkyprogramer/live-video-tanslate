@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import sys
 from typing import Any
@@ -84,6 +85,7 @@ def run_asr_units(
     buckets: dict[int, int] = {}
     empty_count = 0
     failed_unit_count = 0
+    missing_timing_count = 0
     error_flags_count: dict[str, int] = {}
     collar_delays: list[float] = []
     peak_mlx = 0.0
@@ -109,23 +111,78 @@ def run_asr_units(
         if not txt:
             empty_count += 1
         flags = [str(fl) for fl in (hyp.flags or [])]
-        is_failed = any(fl.startswith("ane_error_") or fl == "error" for fl in flags)
-        tot_ms = float(hyp.timing.get("total_ms", 0.0))
-        latencies.append(tot_ms)
+        raw_tot = hyp.timing.get("total_ms")
+        valid_tot = (
+            isinstance(raw_tot, (int, float))
+            and not isinstance(raw_tot, bool)
+            and math.isfinite(float(raw_tot))
+            and float(raw_tot) >= 0.0
+        )
+        if not valid_tot:
+            missing_timing_count += 1
+            if "timing_missing" not in flags:
+                flags.append("timing_missing")
+            tot_ms: float | None = None
+        else:
+            tot_ms = float(raw_tot)
+
+        is_failed = any(
+            fl.startswith(("ane_error_", "native_error"))
+            or fl in {
+                "error",
+                "ane_retired",
+                "ane_too_long",
+                "ane_unavailable",
+                "timeout",
+                "cancelled",
+                "backend_error",
+                "timing_missing",
+            }
+            for fl in flags
+        )
+        if tot_ms is not None:
+            latencies.append(tot_ms)
+            if not is_failed:
+                ok_latencies.append(tot_ms)
         if is_failed:
             failed_unit_count += 1
-        else:
-            ok_latencies.append(tot_ms)
         for fl in flags:
             error_flags_count[fl] = error_flags_count.get(fl, 0) + 1
         if "predict_ms" in hyp.timing:
-            predict_ms.append(float(hyp.timing["predict_ms"]))
+            raw_pred = hyp.timing["predict_ms"]
+            if (
+                isinstance(raw_pred, (int, float))
+                and not isinstance(raw_pred, bool)
+                and math.isfinite(float(raw_pred))
+                and float(raw_pred) >= 0.0
+            ):
+                predict_ms.append(float(raw_pred))
         if "decode_ms" in hyp.timing:
-            decode_ms.append(float(hyp.timing["decode_ms"]))
-        if "bucket_mel" in hyp.timing:
-            bm = int(hyp.timing["bucket_mel"])
+            raw_dec = hyp.timing["decode_ms"]
+            if (
+                isinstance(raw_dec, (int, float))
+                and not isinstance(raw_dec, bool)
+                and math.isfinite(float(raw_dec))
+                and float(raw_dec) >= 0.0
+            ):
+                decode_ms.append(float(raw_dec))
+        raw_bm = hyp.timing.get("bucket_mel")
+        if (
+            isinstance(raw_bm, (int, float))
+            and not isinstance(raw_bm, bool)
+            and math.isfinite(float(raw_bm))
+            and int(raw_bm) > 0
+        ):
+            bm = int(raw_bm)
             buckets[bm] = buckets.get(bm, 0) + 1
-        peak_mlx = max(peak_mlx, float(hyp.timing.get("peak_mlx_mib", 0.0)))
+        raw_mlx = hyp.timing.get("peak_mlx_mib")
+        if (
+            isinstance(raw_mlx, (int, float))
+            and not isinstance(raw_mlx, bool)
+            and math.isfinite(float(raw_mlx))
+            and float(raw_mlx) > 0.0
+        ):
+            peak_mlx = max(peak_mlx, float(raw_mlx))
 
         cer_v2_row = score_asr(unit["reference_ja"], txt, "cer_v2")
         rows.append({
@@ -143,8 +200,9 @@ def run_asr_units(
             "D": cer_v2_row["D"],
             "I": cer_v2_row["I"],
             "N": cer_v2_row["N"],
+            "total_ms": tot_ms,
             "timing": hyp.timing,
-            "flags": hyp.flags,
+            "flags": flags,
         })
 
     ref_all = "".join(str(u["reference_ja"]) for u in units)
@@ -162,17 +220,20 @@ def run_asr_units(
         "N": sum_n,
         "cer": round((sum_s + sum_d + sum_i) / max(1, sum_n), 4),
     }
+    latency_complete = missing_timing_count == 0 and len(latencies) == len(rows)
     summary = {
         "units": len(rows),
         "empty_count": empty_count,
         "empty_unit_count": empty_count,
         "failed_unit_count": failed_unit_count,
+        "missing_timing_count": missing_timing_count,
+        "latency_complete": latency_complete,
         "error_flags_count": error_flags_count,
         "left_context_s": left_context_s,
         "right_collar_ms": right_collar_ms,
         "extra_collar_delay_ms": round(sum(collar_delays) / max(1, len(collar_delays)), 2),
-        "latency_p50_ms": nearest_rank_quantile(latencies, 0.50),
-        "latency_p95_ms": nearest_rank_quantile(latencies, 0.95),
+        "latency_p50_ms": nearest_rank_quantile(latencies, 0.50) if latency_complete and latencies else None,
+        "latency_p95_ms": nearest_rank_quantile(latencies, 0.95) if latency_complete and latencies else None,
         "latency_ok_p50_ms": nearest_rank_quantile(ok_latencies, 0.50) if ok_latencies else None,
         "latency_ok_p95_ms": nearest_rank_quantile(ok_latencies, 0.95) if ok_latencies else None,
         "predict_p50_ms": nearest_rank_quantile(predict_ms, 0.50) if predict_ms else None,
@@ -188,10 +249,15 @@ def run_asr_units(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Stage 8 ASR same-span runner")
+    parser = argparse.ArgumentParser(description="Stage 8 ASR manifest contract validator (inference runs via run_t5_batch2 / run_round1_nemotron)")
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--arm", required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--validate-only",
+        action="store_true",
+        help="Explicitly confirm manifest/output path validation without running ASR inference",
+    )
     args = parser.parse_args(argv)
 
     manifest = load_manifest(args.manifest)
@@ -202,8 +268,14 @@ def main(argv: list[str] | None = None) -> int:
     if manifest_out and Path(args.out).resolve() != Path(manifest_out).resolve():
         sys.stderr.write(f"out mismatch: --out={args.out} != manifest output_dir={manifest_out}\n")
         return 2
+    if not args.validate_only:
+        sys.stderr.write(
+            "bench_asr CLI is a manifest validator only and does not execute ASR inference. "
+            "Pass --validate-only for validation, or use p0.stage8_eval.run_t5_batch2 / run_round1_nemotron for inference.\n"
+        )
+        return 2
 
-    sys.stderr.write(f"bench_asr CLI validated for arm={args.arm}; use batch runner for multi-arm sweeps.\n")
+    sys.stderr.write(f"bench_asr CLI validated (--validate-only) for arm={args.arm}.\n")
     return 0
 
 

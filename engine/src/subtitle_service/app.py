@@ -4,10 +4,8 @@ import hmac
 import json
 import logging
 import os
-import re
 import threading
 import time
-import unicodedata
 from uuid import uuid4
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -15,7 +13,17 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import Response
 
-from .backend import BackendError, Caption, CaptionDelta, CaptionDiscard, SubtitleBackend, Warning
+from .backend import (
+    BackendError,
+    Caption,
+    CaptionDelta,
+    CaptionDiscard,
+    HAN_RE as HAN,
+    KANA_RE as KANA,
+    SubtitleBackend,
+    Warning,
+    validate_zh_caption,
+)
 from .config import Settings
 
 log = logging.getLogger(__name__)
@@ -32,8 +40,6 @@ CLOSE_CODES = {
     "busy": 1013, "overloaded": 1013,
 }
 AUDIO = {"format": "s16le", "sample_rate": 16000, "channels": 1}
-KANA = re.compile(r"[\u3041-\u309f\u30a1-\u30ff\u31f0-\u31ff\uff66-\uff9f]")
-HAN = re.compile(r"[\u3400-\u9fff\U00020000-\U0002fa1f]")
 
 
 def control(text):
@@ -53,14 +59,20 @@ def matches(secret, supplied):
 
 
 def chinese(text):
-    value = unicodedata.normalize("NFKC", text).strip()
-    if not HAN.search(value) or KANA.search(value) or "hy_place" in value or "<|" in value:
-        return None
-    return text.strip()
+    return validate_zh_caption(text)
 
 
 class Connection:
-    _FLUSH_STAGES = frozenset({"ready", "ws_sent", "ws_delta_sent", "ws_discard_sent", "gateway_filtered", "asr_end", "mt_end"})
+    _FLUSH_STAGES = frozenset({
+        "ready",
+        "ws_sent",
+        "ws_delta_sent",
+        "ws_discard_sent",
+        "terminal_unreachable",
+        "gateway_filtered",
+        "asr_end",
+        "mt_end",
+    })
 
     def __init__(self, ws, trace_path):
         self.ws = ws
@@ -101,23 +113,68 @@ class Connection:
             data["session_id"] = self.session_id
         await self.ws.send_json({"type": type_, **data})
 
-    async def emit(self, item):
+    async def _send_terminal(
+        self,
+        type_: str,
+        unreachable_reason: str,
+        *,
+        trace_stage: str,
+        trace_fields: dict,
+        commit_end_sample: int | None = None,
+        **payload,
+    ) -> None:
+        next_seq = self.seq + 1
+        was_delta = self.delta_active
+        try:
+            await self.send(type_, seq=next_seq, **payload)
+        except (WebSocketDisconnect, OSError, RuntimeError):
+            if was_delta:
+                self.seq = next_seq
+                self.delta_active = False
+                if self.trace_path:
+                    self.record("terminal_unreachable", seq=next_seq, reason=unreachable_reason)
+            raise
+        self.seq = next_seq
+        if commit_end_sample is not None:
+            self.last_end = commit_end_sample
+        self.delta_active = False
+        if self.trace_path:
+            self.record(trace_stage, seq=next_seq, **trace_fields)
+
+    async def discard_active_on_error(self, reason: str) -> bool:
+        async with self.write_lock:
+            if not self.delta_active:
+                return False
+            seq = self.seq + 1
+            self.seq = seq
+            self.delta_active = False
+            try:
+                await self.send("caption_discard", seq=seq, reason=reason)
+            except (WebSocketDisconnect, OSError, RuntimeError):
+                if self.trace_path:
+                    self.record("terminal_unreachable", seq=seq, reason=reason)
+                return False
+            if self.trace_path:
+                self.record("ws_discard_sent", seq=seq, reason=reason)
+            return True
+
+    async def emit(self, item) -> bool | None:
         async with self.write_lock:
             if not self.active:
-                return
+                return False if isinstance(item, Caption) else None
             if isinstance(item, BackendError):
                 if not self.failure.done():
                     self.failure.set_result(item)
-                return
+                return None
             if isinstance(item, Warning):
                 await self.send("warning", code=item.code)
-                return
+                return None
             if isinstance(item, CaptionDelta):
                 text = chinese(item.text_zh)
                 if text is None:
-                    return
+                    return None
                 if not (0 <= item.start_sample < item.end_sample <= self.accepted):
-                    return
+                    return None
                 self.delta_active = True
                 extra = {"delta_kind": item.kind} if item.kind is not None else {}
                 await self.send("caption_delta", seq=self.seq + 1, start_sample=item.start_sample,
@@ -126,51 +183,64 @@ class Connection:
                     self.record("ws_delta_sent", seq=self.seq + 1, segment_id=item.segment_id,
                                 start_sample=item.start_sample, end_sample=item.end_sample,
                                 delta_kind=item.kind or "unknown", text_zh=text)
-                return
+                return None
             if isinstance(item, CaptionDiscard):
                 if not self.delta_active:
-                    return
-                self.seq += 1
-                self.delta_active = False
+                    return None
                 reason = item.reason or "invalid"
-                await self.send("caption_discard", seq=self.seq, reason=reason)
-                if self.trace_path:
-                    self.record("ws_discard_sent", seq=self.seq, reason=reason,
-                                segment_id=item.segment_id, start_sample=item.start_sample,
-                                end_sample=item.end_sample)
-                return
+                await self._send_terminal(
+                    "caption_discard",
+                    reason,
+                    trace_stage="ws_discard_sent",
+                    trace_fields={
+                        "reason": reason,
+                        "segment_id": item.segment_id,
+                        "start_sample": item.start_sample,
+                        "end_sample": item.end_sample,
+                    },
+                    reason=reason,
+                )
+                return None
             text = chinese(item.text_zh)
             span = {"segment_id": item.segment_id, "start_sample": item.start_sample,
-                    "end_sample": item.end_sample} if self.trace_path else None
+                    "end_sample": item.end_sample} if self.trace_path else {}
             if text is None:
-                if span is not None:
+                if self.trace_path:
                     self.record("gateway_filtered", code="translation_invalid", text_zh=item.text_zh, **span)
                 await self.send("warning", code="translation_invalid")
                 if self.delta_active:
-                    self.seq += 1
-                    self.delta_active = False
-                    await self.send("caption_discard", seq=self.seq, reason="translation_invalid")
-                    if span is not None:
-                        self.record("ws_discard_sent", seq=self.seq, reason="translation_invalid", **span)
-                return
+                    await self._send_terminal(
+                        "caption_discard",
+                        "translation_invalid",
+                        trace_stage="ws_discard_sent",
+                        trace_fields={"reason": "translation_invalid", **span},
+                        reason="translation_invalid",
+                    )
+                return False
             if not (0 <= item.start_sample < item.end_sample <= self.accepted and item.end_sample >= self.last_end):
-                if span is not None:
+                if self.trace_path:
                     self.record("gateway_filtered", code="adapter_unaligned", text_zh=text, **span)
                 await self.send("warning", code="adapter_unaligned")
                 if self.delta_active:
-                    self.seq += 1
-                    self.delta_active = False
-                    await self.send("caption_discard", seq=self.seq, reason="adapter_unaligned")
-                    if span is not None:
-                        self.record("ws_discard_sent", seq=self.seq, reason="adapter_unaligned", **span)
-                return
-            self.seq += 1
-            self.last_end = item.end_sample
-            self.delta_active = False
-            await self.send("caption", seq=self.seq, start_sample=item.start_sample,
-                            end_sample=item.end_sample, text_zh=text)
-            if span is not None:
-                self.record("ws_sent", seq=self.seq, text_zh=text, **span)
+                    await self._send_terminal(
+                        "caption_discard",
+                        "adapter_unaligned",
+                        trace_stage="ws_discard_sent",
+                        trace_fields={"reason": "adapter_unaligned", **span},
+                        reason="adapter_unaligned",
+                    )
+                return False
+            await self._send_terminal(
+                "caption",
+                "caption_send_failed",
+                trace_stage="ws_sent",
+                trace_fields={"text_zh": text, **span},
+                commit_end_sample=item.end_sample,
+                start_sample=item.start_sample,
+                end_sample=item.end_sample,
+                text_zh=text,
+            )
+            return True
 
     async def stream(self, session):
         queue = asyncio.Queue()
@@ -400,10 +470,17 @@ def create_app(config: Settings, token: str, backends: dict[str, SubtitleBackend
             await connection.send("finished", accepted_samples=connection.accepted)
             await ws.close()
         except WebSocketDisconnect:
-            pass
+            async with connection.write_lock:
+                if connection.delta_active:
+                    connection.seq += 1
+                    connection.delta_active = False
+                    if trace_path:
+                        connection.record("terminal_unreachable", seq=connection.seq, reason="disconnect")
         except Exception as exc:
             error = exc if isinstance(exc, BackendError) else BackendError()
             log.info("session_end code=%s", error.code)
+            connection.active = False
+            await connection.discard_active_on_error(error.code)
             data = {"code": error.code}
             if error.reason:
                 data["reason"] = error.reason

@@ -625,3 +625,292 @@ def test_r3_backpressure_drains_within_deadline_and_handles_finish_or_disconnect
             srv.should_exit = True
             t.join(4)
             assert not t.is_alive()
+
+
+def test_w1_background_exception_after_delta_emits_caption_discard_before_error(config):
+    class ErrorAfterDeltaSession:
+        def __init__(self, emit):
+            self.emit = emit
+            self.samples = 0
+
+        async def accept_pcm(self, frame):
+            self.samples += len(frame) // 2
+
+        async def finish(self):
+            await self.emit(CaptionDelta(0, self.samples, "正在翻译的预告", kind="preview"))
+            await self.emit(BackendError("backend_error"))
+
+        async def aclose(self):
+            pass
+
+    from subtitle_service.backend import BackendError
+
+    class B(Fake):
+        async def open(self, emit, *, record=None):
+            return ErrorAfterDeltaSession(emit)
+
+    with client(config, B()) as (c, _), websocket(c) as ws:
+        start(ws)
+        ws.send_bytes(bytes(2048))
+        ws.send_json(FIXTURE["finish"])
+        d1 = ws.receive_json()
+        disc = ws.receive_json()
+        err = ws.receive_json()
+        jsonschema.validate(d1, SCHEMA)
+        jsonschema.validate(disc, SCHEMA)
+        assert d1["type"] == "caption_delta" and d1["seq"] == 1
+        assert disc == {
+            "type": "caption_discard",
+            "session_id": d1["session_id"],
+            "seq": 1,
+            "reason": "backend_error",
+        }
+        assert err == {"type": "error", "code": "backend_error", "session_id": d1["session_id"]}
+        with pytest.raises(WebSocketDisconnect) as close_exc:
+            ws.receive_json()
+        assert close_exc.value.code == 1011
+
+
+def test_w1_background_exception_after_final_caption_does_not_discard(config):
+    from subtitle_service.backend import BackendError
+
+    class ErrorAfterCaptionSession:
+        def __init__(self, emit):
+            self.emit = emit
+            self.samples = 0
+
+        async def accept_pcm(self, frame):
+            self.samples += len(frame) // 2
+
+        async def finish(self):
+            await self.emit(CaptionDelta(0, self.samples, "预告", kind="preview"))
+            await self.emit(Caption(0, self.samples, "已终结字幕。"))
+            await self.emit(BackendError("backend_error"))
+
+        async def aclose(self):
+            pass
+
+    class B(Fake):
+        async def open(self, emit, *, record=None):
+            return ErrorAfterCaptionSession(emit)
+
+    with client(config, B()) as (c, _), websocket(c) as ws:
+        start(ws)
+        ws.send_bytes(bytes(2048))
+        ws.send_json(FIXTURE["finish"])
+        d1 = ws.receive_json()
+        cap = ws.receive_json()
+        err = ws.receive_json()
+        assert d1["type"] == "caption_delta" and d1["seq"] == 1
+        assert cap["type"] == "caption" and cap["seq"] == 1
+        assert err == {"type": "error", "code": "backend_error", "session_id": d1["session_id"]}
+
+
+def test_w1_disconnect_after_delta_records_terminal_unreachable(config, tmp_path, monkeypatch):
+    trace_p = tmp_path / "trace_disconnect.jsonl"
+    monkeypatch.setenv("SUBTITLE_BENCH_TRACE", str(trace_p))
+
+    class HangAfterDeltaSession:
+        def __init__(self, emit):
+            self.emit = emit
+            self.samples = 0
+
+        async def accept_pcm(self, frame):
+            self.samples += len(frame) // 2
+            await self.emit(CaptionDelta(0, self.samples, "断连前预告", kind="preview"))
+
+        async def finish(self):
+            await asyncio.sleep(2.0)
+
+        async def aclose(self):
+            pass
+
+    class B(Fake):
+        async def open(self, emit, *, record=None):
+            return HangAfterDeltaSession(emit)
+
+    b = B()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        orig_port = config.server.port
+        config.server.port = port
+        srv = uvicorn.Server(
+            uvicorn.Config(
+                app.create_app(config, TOKEN, {"reazon-hy": b}),
+                log_level="error",
+                ws="websockets-sansio",
+            )
+        )
+        t = Thread(target=srv.run, kwargs={"sockets": [listener]}, daemon=True)
+        t.start()
+        dl = time.monotonic() + 3.0
+        while not srv.started:
+            assert time.monotonic() < dl
+            time.sleep(0.01)
+
+        async def _client_flow():
+            uri = f"ws://127.0.0.1:{port}/v1/captions"
+            async with connect(uri, origin=ORIGIN, proxy=None) as ws:
+                await ws.send(json.dumps(FIXTURE["start"]))
+                json.loads(await ws.recv())  # ready
+                await ws.send(bytes(2048))
+                ev = json.loads(await ws.recv())
+                assert ev["type"] == "caption_delta"
+            # Wait for backend disconnect handling to flush trace
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if trace_p.is_file() and "terminal_unreachable" in trace_p.read_text(encoding="utf-8"):
+                    break
+                await asyncio.sleep(0.02)
+
+        try:
+            asyncio.run(_client_flow())
+            events = [json.loads(line) for line in trace_p.read_text(encoding="utf-8").splitlines() if line.strip()]
+            stages = [e["stage"] for e in events]
+            assert "ws_delta_sent" in stages
+            assert "terminal_unreachable" in stages
+            assert "ws_discard_sent" not in stages
+        finally:
+            config.server.port = orig_port
+            srv.should_exit = True
+            t.join(4)
+            assert not t.is_alive()
+
+
+def test_w1_gateway_unaligned_rejection_rolls_back_history_and_kv(config):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from subtitle_service import local_pipeline as lp
+    from engine.tests.test_mt_cache_contract import _build_fake_translator
+
+    tr, tok, backing, _ = _build_fake_translator(
+        context_turns=4,
+        outputs_by_input={
+            "テスト一": "第一句中文。",
+            "テスト二": "错位这句中文。",
+            "テスト三": "第三句中文。",
+        },
+    )
+
+    class StubBackend(Fake):
+        def __init__(self):
+            super().__init__()
+            self.uses_ane_asr = False
+            self.uses_gpu_scheduler = False
+            self.uses_speech_cpp_asr = False
+            self.profile = SimpleNamespace(asr=SimpleNamespace(max_segment_s=0.0, overlap_ms=350, draft_interval_s=0.0))
+            self.translator = tr
+            self.vad_pool = ThreadPoolExecutor(max_workers=1)
+            self.asr_pool = ThreadPoolExecutor(max_workers=1)
+            self.mt_pool = ThreadPoolExecutor(max_workers=1)
+            self.mt_session = None
+
+        async def open(self, emit, *, record=None):
+            mt_sess = tr.new_session()
+            self.mt_session = mt_sess
+            sess = lp.LocalSession(self, object(), mt_sess, emit, record)
+            enqueued = False
+
+            async def _accept(_frame):
+                nonlocal enqueued
+                if not enqueued:
+                    enqueued = True
+                    sess._enqueue_segment(lp.RecognizedSegment(1, 0, 1600, "テスト一"))
+                    # Segment 2 intentionally exceeds accepted audio span (2048 bytes == 1024 samples; wait 1 frame of 6400 bytes == 3200 samples!)
+                    sess._enqueue_segment(lp.RecognizedSegment(2, 1600, 999999, "テスト二"))
+                    sess._enqueue_segment(lp.RecognizedSegment(3, 1600, 3200, "テスト三"))
+
+            async def _finish():
+                await sess.pending.put(None)
+                if sess.mt_task is not None:
+                    await sess.mt_task
+
+            sess.accept_pcm = _accept
+            sess.finish = _finish
+            return sess
+
+        async def aclose(self):
+            self.vad_pool.shutdown()
+            self.asr_pool.shutdown()
+            self.mt_pool.shutdown()
+
+    backend = StubBackend()
+    observed_histories = []
+    orig_commit = tr.commit_pending
+    orig_rollback = tr.rollback_pending
+
+    def spy_commit(pending=None):
+        ok = orig_commit(pending)
+        observed_histories.append(("commit", list(backend.mt_session.history), len(backing)))
+        return ok
+
+    def spy_rollback(pending=None):
+        orig_rollback(pending)
+        observed_histories.append(("rollback", list(backend.mt_session.history), len(backing)))
+
+    tr.commit_pending = spy_commit
+    tr.rollback_pending = spy_rollback
+
+    try:
+        with client(config, backend) as (c, _), websocket(c) as ws:
+            start(ws)
+            ws.send_bytes(bytes(6400))  # accepted == 3200 samples
+            ws.send_json(FIXTURE["finish"])
+            msgs = []
+            while True:
+                ev = ws.receive_json()
+                msgs.append(ev)
+                if ev["type"] == "finished":
+                    break
+            types = [m["type"] for m in msgs]
+            assert "warning" in types
+            warn = next(m for m in msgs if m["type"] == "warning")
+            assert warn["code"] == "adapter_unaligned"
+            captions = [m for m in msgs if m["type"] == "caption"]
+            assert [m["text_zh"] for m in captions] == ["第一句中文。", "第三句中文。"]
+            # Commit-only history & KV length before session.close() confirm segment 2 rolled back cleanly!
+            commit_records = [(h, blen) for kind, h, blen in observed_histories if kind == "commit"]
+            rollback_records = [(h, blen) for kind, h, blen in observed_histories if kind == "rollback"]
+            assert commit_records[0][0] == [("テスト一", "第一句中文。")]
+            assert commit_records[1][0] == [("テスト一", "第一句中文。"), ("テスト三", "第三句中文。")]
+            assert any(h == [("テスト一", "第一句中文。")] and blen == commit_records[0][1] for h, blen in rollback_records)
+    finally:
+        backend.vad_pool.shutdown()
+        backend.asr_pool.shutdown()
+        backend.mt_pool.shutdown()
+
+
+def test_w1_terminal_send_failure_after_delta_records_terminal_unreachable(tmp_path):
+    trace_p = tmp_path / "trace_send_fail.jsonl"
+
+    class BrokenWs:
+        def __init__(self):
+            self.calls = 0
+
+        async def send_json(self, data):
+            self.calls += 1
+            if data.get("type") == "caption":
+                raise WebSocketDisconnect(1006)
+
+    async def _exercise():
+        conn = app.Connection(BrokenWs(), str(trace_p))
+        conn.session_id = "s-broken"
+        conn.accepted = 3200
+        conn.active = True
+        try:
+            await conn.emit(CaptionDelta(0, 1600, "断开前预告", 1, kind="preview"))
+            assert conn.delta_active is True
+            with pytest.raises(WebSocketDisconnect):
+                await conn.emit(Caption(0, 1600, "断开时终稿。", 1))
+            assert conn.delta_active is False
+            assert conn.seq == 1
+        finally:
+            conn.close_trace()
+
+    asyncio.run(_exercise())
+    events = [json.loads(line) for line in trace_p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    stages = [e["stage"] for e in events]
+    assert "ws_delta_sent" in stages
+    assert "terminal_unreachable" in stages
+    assert "ws_sent" not in stages
