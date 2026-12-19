@@ -30,6 +30,8 @@ class AsrConfig(StrictModel):
     vad_pause_ms: int = Field(default=600, ge=100, le=1500)
     max_segment_s: float = Field(default=0.0, ge=0.0, le=30.0)
     overlap_ms: int = Field(default=350, ge=0, le=1000)
+    vad_preroll_ms: int = Field(default=200, ge=0, le=500)
+    vad_postroll_ms: int = Field(default=100, ge=0, le=500)
     pad_ms: int = Field(default=350, ge=0, le=1000)
     decoding: Literal["beam", "greedy", "hybrid"] = "beam"
     device: Literal["cpu", "gpu", "ane"] = "cpu"

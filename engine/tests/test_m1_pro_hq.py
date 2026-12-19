@@ -3159,5 +3159,487 @@ def test_nemo_ane_hybrid_confidence_floor_and_silero_gate_real_assets():
         bridge.close()
 
 
+def test_smart_segmenter_vad_preroll_postroll_and_profiles_overlap(tmp_path):
+    ex_copy = tmp_path / "profiles.example.toml"
+    ex_copy.write_text(
+        (ROOT / "engine/config/profiles.example.toml").read_text(encoding="utf-8").replace(
+            "chrome-extension://<extension-id>", "chrome-extension://" + "a" * 32,
+        ),
+        encoding="utf-8",
+    )
+    settings = load_settings(ex_copy)
+    for pid in ("m1-pro-nemo", "m1-pro-nemo-hymt3"):
+        asr_cfg = settings.profiles[pid].asr
+        assert asr_cfg.max_segment_s == 2.8
+        assert asr_cfg.overlap_ms == 450
+        assert asr_cfg.vad_preroll_ms == 200
+        assert asr_cfg.vad_postroll_ms == 100
+        assert asr_cfg.vad_pause_ms == 180
+        assert asr_cfg.pad_ms == 500
+
+    class WindowedVad:
+        def __init__(self, windows: list[tuple[int, int]]):
+            self._windows = list(windows)
+            self._total = 0
+            self._speaking = False
+            self._q = []
+
+        def accept_waveform(self, arr):
+            self._total += len(arr)
+            self._speaking = False
+            for ws, we in list(self._windows):
+                if self._total >= we + 2880 and (self._total - len(arr)) < we + 2880:
+                    # Realistic Silero ~180ms silence hangover: segment pops >=180ms after speech end
+                    self._windows.remove((ws, we))
+                    self._q.append(type("Seg", (), {
+                        "start": ws,
+                        "samples": np.zeros(we - ws, dtype=np.float32),
+                    })())
+                elif ws <= self._total < we + 2880:
+                    self._speaking = True
+
+        def is_speech_detected(self):
+            return self._speaking
+
+        def empty(self):
+            return not self._q
+
+        @property
+        def front(self):
+            return self._q[0]
+
+        def pop(self):
+            self._q.pop(0)
+
+        def flush(self):
+            self._speaking = False
+
+    # Build 6.0s of 200ms frames with distinct amplitude ramps; silent gap > 1.2s before second speech window
+    # Window 1: [3200, 19200) -> expected preroll [0, 3200) + postroll [19200, 20800) => [0, 20800)
+    # Window 2: [51200, 64000) -> 2.0s after Window 1 (>1.5s trim window, preroll [48000, 51200) must survive!)
+    #                              expected postroll clamped at flush vs total_samples [48000, 65600)
+    total = 80000
+    pcm = (np.arange(total, dtype=np.float32) / float(total))
+    vad = WindowedVad([(3200, 19200), (51200, 64000)])
+    seg = lp._SmartSegmenter(vad, max_segment_s=2.8, overlap_ms=450, vad_preroll_ms=200, vad_postroll_ms=100)
+    chunks = []
+    for off in range(0, total, 3200):
+        frame = (pcm[off : off + 3200] * 32767.0).astype("<i2").tobytes()
+        chunks.extend(seg.push(frame))
+    chunks.extend(seg.push(None))
+
+    assert len(chunks) == 2
+    assert chunks[0].cut_reason == "vad_natural"
+    assert chunks[0].start_sample == 0
+    assert len(chunks[0].samples) == 20800
+    assert np.isclose(chunks[0].samples[1600], pcm[1600], atol=1e-4)
+
+    assert chunks[1].cut_reason == "vad_natural"
+    assert chunks[1].start_sample == 48000
+    assert len(chunks[1].samples) == 17600
+    assert np.isclose(chunks[1].samples[0], pcm[48000], atol=1e-4)
+
+    # Burst split followed by vad_tail also receives postroll_samples clamped by total_samples
+    pcm_burst = np.ones(64000, dtype=np.float32) * 0.2
+    vad_burst = WindowedVad([(0, 51200)])
+    seg_b = lp._SmartSegmenter(vad_burst, max_segment_s=2.8, overlap_ms=450, vad_preroll_ms=200, vad_postroll_ms=100)
+    emitted_b = []
+    for off in range(0, 64000, 3200):
+        frame = (pcm_burst[off : off + 3200] * 32767.0).astype("<i2").tobytes()
+        emitted_b.extend(seg_b.push(frame))
+    emitted_b.extend(seg_b.push(None))
+    assert emitted_b[0].cut_reason == "energy_valley"
+    assert emitted_b[-1].cut_reason == "vad_tail"
+    assert emitted_b[-1].start_sample + len(emitted_b[-1].samples) == 51200 + 1600
+
+
+def test_nemo_ane_and_speech_cpp_watermark_dual_dedup_parity():
+    import ctypes
+
+    # Setup 2-chunk sequence where Chunk 1 ends at abs=35520 and Chunk 2 has dedup_before=40000.
+    # Watermark cut = min(40000, 35520 + 1280) = 36800 recovers "よね" at abs=38880 after _dedup_boundary_ja!
+    scenario = {
+        "full_text": "そうだねカートなかった",
+        "ane_tokens": [(101, 30), (102, 34)],  # frame*1280 - 8000 + 0 -> 30400, 35520
+        "cpp_tokens": [(2.35, 2.45, "そうだね"), (2.67, 2.77, "カートなかった")],  # (mid - 0.5)*16000 -> 30400, 35520
+        "detok_map": {
+            (101, 102): "そうだねカートなかった",
+            (202, 203, 204): "なかったよねです。",
+            (204,): "です。",
+        },
+        "untimed": 0,
+        "cpp_timestamps_calls": [],
+    }
+
+    bridge = lp.NeMoAneBridge.__new__(lp.NeMoAneBridge)
+    bridge._handle = 1
+    bridge._retired_logged = False
+    bridge._has_timings = False
+    bridge._CANCEL_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+    bridge.last_timings = None
+    bridge.last_token_end_sample = 0
+
+    class FakeAneLib:
+        def nemo_ane_retired(self, _h):
+            return 0
+
+        def nemo_ane_transcribe(self, _h, _ptr, _n, _pad, _beam, _cb, _ud, out_buf, cap, toks, _max_t, n_toks, *_rest):
+            ctypes.memset(out_buf, 0, cap)
+            raw = scenario["full_text"].encode("utf-8")
+            ctypes.memmove(out_buf, raw, len(raw))
+            for i, (tid, fr) in enumerate(scenario["ane_tokens"]):
+                toks[i].token_id = tid
+                toks[i].frame = fr
+            n_toks._obj.value = len(scenario["ane_tokens"])
+            return 0
+
+        def nemo_ane_detokenize(self, _h, ids_ptr, n_ids, detok_buf, cap):
+            ctypes.memset(detok_buf, 0, cap)
+            key = tuple(ids_ptr[i] for i in range(n_ids))
+            raw = scenario["detok_map"].get(key, "").encode("utf-8")
+            ctypes.memmove(detok_buf, raw, len(raw))
+            return 0
+
+    bridge._lib = FakeAneLib()
+
+    rec = lp.SpeechCppNeMoRecognizer.__new__(lp.SpeechCppNeMoRecognizer)
+    rec._model = object()
+    rec._device = "cpu"
+    rec._fallback_device = "cpu"
+    rec._ane = None
+    rec._pad_samples = 8000
+    rec._pad_s = 0.5
+    rec._decoding = b"hybrid"
+    rec._speech_gate = None
+    rec._speech_gate_failed = True
+    rec.last_decode_meta = {}
+
+    class FakeCppLib:
+        def speech_request_new(self, *_a): return 0
+        def speech_request_free(self, *_a): pass
+        def speech_request_set_audio(self, *_a): return 0
+        def speech_request_set_string(self, *_a): return 0
+
+        def speech_request_set_bool(self, _r, key, val):
+            if key == rec._OPT_TIMESTAMPS:
+                scenario["cpp_timestamps_calls"].append(int(val))
+            return 0
+
+        def speech_request_set_progress(self, *_a): return 0
+        def speech_transcribe(self, *_a): return 0
+        def speech_request_result(self, *_a): return 1
+        def speech_result_untimed(self, *_a): return scenario["untimed"]
+        def speech_result_token_count(self, *_a): return len(scenario["cpp_tokens"])
+
+        def speech_result_token(self, _r, idx, st_p, en_p, tp_p):
+            st, en, txt = scenario["cpp_tokens"][idx]
+            st_p._obj.value = st
+            en_p._obj.value = en
+            tp_p._obj.value = txt.encode("utf-8")
+            return 0
+
+        def speech_result_text(self, *_a):
+            return scenario["full_text"].encode("utf-8")
+
+    rec._lib = FakeCppLib()
+    pcm = np.zeros(lp.RATE * 2, dtype=np.float32)
+
+    # 1. Chunk 1 (dedup_before_sample=0, prev_last_tok_sample=0) emits watermark 35520 on BOTH paths
+    t1_ane = bridge.transcribe(pcm, pad_samples=8000, use_beam=2, start_sample=0, dedup_before_sample=0, prev_last_tok_sample=0, prev_ja="")
+    t1_cpp = rec.decode(pcm, start_sample=0, dedup_before_sample=0, prev_last_tok_sample=0, prev_ja="")
+    assert t1_ane == t1_cpp == "そうだねカートなかった"
+    assert bridge.last_token_end_sample == 35520
+    assert rec.last_decode_meta["last_token_end_sample"] == 35520
+    assert scenario["cpp_timestamps_calls"] == [1]
+
+    # 2. Chunk 2 (start=32800, dedup=40000, prev_last_tok=35520) -> effective_cut=36800 recovers "よねです。" on BOTH paths
+    scenario["full_text"] = "カートなかったよねです。"
+    scenario["ane_tokens"] = [(201, 8), (202, 10), (203, 11), (204, 12)]  # abs: 35040, 37600, 38880, 40160
+    scenario["cpp_tokens"] = [
+        (0.59, 0.69, "カート"),       # abs: 32800 + (0.64-0.5)*16000 = 35040
+        (0.75, 0.85, "なかった"),     # abs: 32800 + (0.80-0.5)*16000 = 37600
+        (0.83, 0.93, "よね"),         # abs: 32800 + (0.88-0.5)*16000 = 38880
+        (0.91, 1.01, "です。"),       # abs: 32800 + (0.96-0.5)*16000 = 40160
+    ]
+    t2_ane = bridge.transcribe(
+        pcm, pad_samples=8000, use_beam=2, start_sample=32800, dedup_before_sample=40000,
+        prev_last_tok_sample=35520, prev_ja="そうだねカートなかった",
+    )
+    t2_cpp = rec.decode(
+        pcm, start_sample=32800, dedup_before_sample=40000,
+        prev_last_tok_sample=35520, prev_ja="そうだねカートなかった",
+    )
+    assert t2_ane == t2_cpp == "よねです。"
+    assert bridge.last_token_end_sample == 40160
+    assert rec.last_decode_meta["last_token_end_sample"] == 40160
+    assert rec.last_decode_meta["effective_cut_sample"] == 36800
+
+    # Strict cut without watermark (prev_last_tok_sample=None) drops "よね" and yields only "です。"
+    assert rec.decode(pcm, start_sample=32800, dedup_before_sample=40000, prev_last_tok_sample=None) == "です。"
+
+    # 3. Fallback slack when prev_last_tok_sample=0 -> effective_cut = max(32800, 40000 - 3840) = 36160
+    rec.decode(pcm, start_sample=32800, dedup_before_sample=40000, prev_last_tok_sample=0, prev_ja="")
+    assert rec.last_decode_meta["effective_cut_sample"] == 36160
+
+    # 4. Legal empty when all tokens precede effective_cut (must NOT leak full_text)
+    scenario["ane_tokens"] = [(201, 4)]
+    scenario["cpp_tokens"] = [(0.52, 0.56, "前")]
+    assert bridge.transcribe(pcm, pad_samples=8000, use_beam=2, start_sample=32800, dedup_before_sample=40000, prev_last_tok_sample=35520) == ""
+    assert bridge.last_token_end_sample == 0
+    assert rec.decode(pcm, start_sample=32800, dedup_before_sample=40000, prev_last_tok_sample=35520) == ""
+    assert rec.last_decode_meta["last_token_end_sample"] == 0
+
+    # 5. Untimed fallback applies _dedup_boundary_ja and clears watermark
+    scenario["untimed"] = 1
+    scenario["full_text"] = "なかったよね。"
+    out_untimed = rec.decode(
+        pcm, start_sample=32800, dedup_before_sample=40000,
+        prev_last_tok_sample=35520, prev_ja="そうだねカートなかった",
+    )
+    assert out_untimed == "よね。"
+    assert rec.last_decode_meta["last_token_end_sample"] == 0
+
+
+def test_isolated_single_char_tail_suppression_and_session_watermark_lifecycle():
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from subtitle_service.app import Connection
+
+    # 1. Predicate boundary behavior
+    assert lp._is_isolated_single_char_tail("よ。", cut_reason="vad_tail", dedup_before_sample=40000) is True
+    assert lp._is_isolated_single_char_tail("か。", cut_reason="vad_tail", dedup_before_sample=40000) is True
+    assert lp._is_isolated_single_char_tail("い。", cut_reason="vad_tail", dedup_before_sample=40000) is True
+    assert lp._is_isolated_single_char_tail("え？", cut_reason="vad_tail", dedup_before_sample=40000) is False
+    assert lp._is_isolated_single_char_tail("あ！", cut_reason="vad_tail", dedup_before_sample=40000) is False
+    assert lp._is_isolated_single_char_tail("車。", cut_reason="vad_tail", dedup_before_sample=40000) is False
+    assert lp._is_isolated_single_char_tail("よね", cut_reason="vad_tail", dedup_before_sample=40000) is False
+    assert lp._is_isolated_single_char_tail("結婚!?", cut_reason="vad_tail", dedup_before_sample=40000) is False
+    assert lp._is_isolated_single_char_tail("はい。", cut_reason="vad_tail", dedup_before_sample=40000) is False
+    assert lp._is_isolated_single_char_tail("よ。", cut_reason="vad_natural", dedup_before_sample=0) is False
+
+    # 2. Full LocalSession -> Connection.emit -> FakeWs lifecycle (ANE parallel & GPU serial)
+    class StubTranslator:
+        last_translate_meta = {"stop_reason": "eos", "valid": True}
+
+        @staticmethod
+        def translate_draft(_tr, text_ja, cancel_event=None):
+            return "草稿预览" if text_ja else ""
+
+        @staticmethod
+        def translate(_tr, text_ja, **_kw):
+            mapping = {
+                "いいな運んでもらえて。": "真好有人搬呢。",
+                "おはよう。": "早上好。",
+            }
+            return mapping.get(text_ja, "")
+
+    class FakeWs:
+        def __init__(self):
+            self.sent = []
+
+        async def send_json(self, payload):
+            self.sent.append(payload)
+
+    class FakeVad:
+        def accept_waveform(self, _a): pass
+        def is_speech_detected(self): return False
+        def empty(self): return True
+        def flush(self): pass
+
+    for use_ane_parallel in (True, False):
+        decode_calls: list[dict] = []
+
+        class WatermarkRecognizer:
+            last_decode_meta = {}
+
+            def decode(
+                self,
+                _samples,
+                *,
+                cancel_event=None,
+                start_sample=0,
+                dedup_before_sample=0,
+                prev_last_tok_sample=None,
+                prev_ja="",
+                decoding_override=None,
+                **_kw,
+            ):
+                decode_calls.append({
+                    "mode": decoding_override or "final",
+                    "start": start_sample,
+                    "dedup": dedup_before_sample,
+                    "prev_tok": prev_last_tok_sample,
+                    "prev_ja": prev_ja,
+                })
+                if decoding_override == "greedy":
+                    self.last_decode_meta = {"backend": "ane", "last_token_end_sample": 99999, "bgm_filtered": None}
+                    return "いいな運んでもらえてよ。"
+                if start_sample == 0:
+                    self.last_decode_meta = {"backend": "ane", "last_token_end_sample": 35520, "bgm_filtered": None}
+                    return "いいな運んでもらえて。"
+                if dedup_before_sample == 40000:
+                    self.last_decode_meta = {"backend": "ane", "last_token_end_sample": 42000, "bgm_filtered": None}
+                    return "よ。"
+                self.last_decode_meta = {"backend": "ane", "last_token_end_sample": 88000, "bgm_filtered": None}
+                return "おはよう。"
+
+        rec = WatermarkRecognizer()
+
+        class StubBackend:
+            uses_mlx_asr = False
+            uses_speech_cpp_asr = True
+            uses_gpu_scheduler = not use_ane_parallel
+            uses_ane_asr = True
+            ane_runtime_active = use_ane_parallel
+            recognizer = rec
+            translator = StubTranslator()
+            asr_pool = ThreadPoolExecutor(max_workers=1)
+            mt_pool = ThreadPoolExecutor(max_workers=1)
+            vad_pool = ThreadPoolExecutor(max_workers=1)
+            _gpu_fallback_lock = threading.Lock()
+            profile = SimpleNamespace(
+                asr=SimpleNamespace(max_segment_s=2.8, overlap_ms=450, vad_preroll_ms=200, vad_postroll_ms=100, draft_interval_s=0.0)
+            )
+
+        traces: list[tuple[str, dict]] = []
+
+        async def scenario():
+            b = StubBackend()
+            ws = FakeWs()
+            conn = Connection(ws, None)
+            conn.session_id = "s-wm"
+            conn.active = True
+            conn.accepted = int(10.0 * lp.RATE)
+            sess = lp.LocalSession(b, FakeVad(), lp._NoopSession(), conn.emit, lambda st, **f: traces.append((st, f)))
+
+            # Chunk 1: energy_valley sets watermark=35520 and emits caption
+            sess._asr_queue.append(lp._PendingAudio(1, 0, 40000, np.zeros(40000, dtype=np.float32), False, 0, "", 0, "energy_valley"))
+            if use_ane_parallel:
+                sess._ane_asr_ready.set()
+            else:
+                sess._work_ready.set()
+            for _ in range(100):
+                if any(m.get("type") == "caption" and m.get("text_zh") == "真好有人搬呢。" for m in ws.sent):
+                    break
+                await asyncio.sleep(0.01)
+            assert sess._last_asr_tok_sample == 35520
+            assert sess._last_ja == "いいな運んでもらえて。"
+
+            # Draft ASR reads watermark=35520 without mutating session _last_asr_tok_sample or _last_ja
+            sess._pending_draft = lp._DraftSnapshot(32800, 56000, np.zeros(23200, dtype=np.float32), 40000)
+            (sess._ane_asr_ready if use_ane_parallel else sess._work_ready).set()
+            for _ in range(100):
+                if any(m.get("type") == "caption_delta" and m.get("text_zh") == "草稿预览" for m in ws.sent):
+                    break
+                await asyncio.sleep(0.01)
+            assert sess._last_asr_tok_sample == 35520
+            assert sess._last_ja == "いいな運んでもらえて。"
+
+            # Chunk 2: vad_tail returns "よ。" -> suppressed -> CaptionDiscard emitted & watermark reset to 0
+            sess._asr_queue.append(lp._PendingAudio(2, 32800, 62000, np.zeros(29200, dtype=np.float32), True, 40000, "", 0, "vad_tail"))
+            # Chunk 3: new vad_natural starts clean with prev_tok=0, prev_ja=""
+            sess._asr_queue.append(lp._PendingAudio(3, 70000, 90000, np.zeros(20000, dtype=np.float32), False, 0, "", 0, "vad_natural"))
+            if use_ane_parallel:
+                sess._asr_input_done = True
+                sess._ane_asr_ready.set()
+                await asyncio.shield(sess._cpp_asr_task)
+                await asyncio.shield(sess.mt_task)
+            else:
+                sess._input_done = True
+                sess._work_ready.set()
+                await asyncio.shield(sess.mt_task)
+            await sess.aclose()
+            b.asr_pool.shutdown()
+            b.mt_pool.shutdown()
+            b.vad_pool.shutdown()
+            return ws.sent
+
+        sent_msgs = asyncio.run(scenario())
+        assert [c["mode"] for c in decode_calls] == ["final", "greedy", "final", "final"]
+        assert decode_calls[0]["prev_tok"] == 0 and decode_calls[0]["prev_ja"] == ""
+        assert decode_calls[1]["prev_tok"] == 35520 and decode_calls[1]["prev_ja"] == "いいな運んでもらえて。"
+        assert decode_calls[2]["prev_tok"] == 35520 and decode_calls[2]["prev_ja"] == "いいな運んでもらえて。"
+        assert decode_calls[3]["prev_tok"] == 0 and decode_calls[3]["prev_ja"] == ""
+
+        asr_ends = [f for st, f in traces if st == "asr_end"]
+        assert asr_ends[1]["text_ja"] == ""
+        assert asr_ends[1]["raw_text_ja"] == "よ。"
+        assert asr_ends[1]["mt_skipped"] == "isolated_tail"
+
+        discards = [m for m in sent_msgs if m.get("type") == "caption_discard"]
+        assert len(discards) == 1 and discards[0]["reason"] == "asr_empty"
+        captions = [m for m in sent_msgs if m.get("type") == "caption"]
+        assert [c["text_zh"] for c in captions] == ["真好有人搬呢。", "早上好。"]
+
+    # 3. CPU _run_cpp_asr scheduler also resets stale watermark across empty intermediate energy_valley
+    cpu_calls: list[dict] = []
+
+    class CpuRec:
+        last_decode_meta = {}
+
+        def decode(self, _samples, *, cancel_event=None, start_sample=0, dedup_before_sample=0, prev_last_tok_sample=None, prev_ja=""):
+            cpu_calls.append({"start": start_sample, "dedup": dedup_before_sample, "prev_tok": prev_last_tok_sample})
+            if start_sample == 0:
+                self.last_decode_meta = {"backend": "speech_cpp_cpu", "last_token_end_sample": 35520}
+                return "第一段。"
+            if start_sample == 32800:
+                self.last_decode_meta = {"backend": "speech_cpp_cpu", "last_token_end_sample": 0}
+                return ""
+            if start_sample == 72800:
+                self.last_decode_meta = {"backend": "speech_cpp_cpu", "last_token_end_sample": 85000}
+                return "よ。"
+            self.last_decode_meta = {"backend": "speech_cpp_cpu", "last_token_end_sample": 100000}
+            return "结束。"
+
+    class CpuStubTranslator:
+        last_translate_meta = {"stop_reason": "eos", "valid": True}
+
+        @staticmethod
+        def translate(_tr, text_ja, **_kw):
+            return {"第一段。": "第一段。", "结束。": "结束。"}.get(text_ja, "")
+
+    cpu_traces: list[tuple[str, dict]] = []
+
+    async def cpu_scenario():
+        b = type("CpuBackend", (), {
+            "uses_mlx_asr": False,
+            "uses_speech_cpp_asr": True,
+            "uses_gpu_scheduler": False,
+            "uses_ane_asr": False,
+            "ane_runtime_active": False,
+            "recognizer": CpuRec(),
+            "translator": CpuStubTranslator(),
+            "asr_pool": ThreadPoolExecutor(max_workers=1),
+            "mt_pool": ThreadPoolExecutor(max_workers=1),
+            "vad_pool": ThreadPoolExecutor(max_workers=1),
+            "profile": SimpleNamespace(asr=SimpleNamespace(max_segment_s=2.8, overlap_ms=450, vad_preroll_ms=200, vad_postroll_ms=100, draft_interval_s=0.0)),
+        })()
+        ws = FakeWs()
+        conn = Connection(ws, None)
+        conn.session_id = "s-cpu"
+        conn.active = True
+        conn.accepted = int(10.0 * lp.RATE)
+        sess = lp.LocalSession(b, FakeVad(), lp._NoopSession(), conn.emit, lambda st, **f: cpu_traces.append((st, f)))
+        await sess._cpp_asr_queue.put(lp._PendingAudio(1, 0, 40000, np.zeros(40000, dtype=np.float32), False, 0, "", 0, "energy_valley"))
+        await sess._cpp_asr_queue.put(lp._PendingAudio(2, 32800, 80000, np.zeros(47200, dtype=np.float32), True, 40000, "", 0, "energy_valley"))
+        await sess._cpp_asr_queue.put(lp._PendingAudio(3, 72800, 96000, np.zeros(23200, dtype=np.float32), True, 80000, "", 0, "vad_tail"))
+        await sess._cpp_asr_queue.put(lp._PendingAudio(4, 98000, 112000, np.zeros(14000, dtype=np.float32), False, 0, "", 0, "vad_natural"))
+        await sess._cpp_asr_queue.put(None)
+        await asyncio.shield(sess._cpp_asr_task)
+        await asyncio.shield(sess.mt_task)
+        await sess.aclose()
+        b.asr_pool.shutdown()
+        b.mt_pool.shutdown()
+        b.vad_pool.shutdown()
+        return ws.sent
+
+    cpu_sent = asyncio.run(cpu_scenario())
+    assert [c["prev_tok"] for c in cpu_calls] == [0, 35520, 0, 0]
+    cpu_asrs = [f for st, f in cpu_traces if st == "asr_end"]
+    assert cpu_asrs[2]["mt_skipped"] == "isolated_tail" and cpu_asrs[2]["text_ja"] == ""
+    assert [m["text_zh"] for m in cpu_sent if m.get("type") == "caption"] == ["第一段。", "结束。"]
+
+
+
 
 

@@ -65,7 +65,9 @@ device = "ane"
 draft_interval_s = 1.2
 vad_pause_ms = 180
 max_segment_s = 2.8
-overlap_ms = 350
+overlap_ms = 450
+vad_preroll_ms = 200
+vad_postroll_ms = 100
 pad_ms = 500
 
 [profiles.m1-pro-nemo.mt]
@@ -87,7 +89,9 @@ device = "ane"
 draft_interval_s = 1.2
 vad_pause_ms = 180
 max_segment_s = 2.8
-overlap_ms = 350
+overlap_ms = 450
+vad_preroll_ms = 200
+vad_postroll_ms = 100
 pad_ms = 500
 
 [profiles.m1-pro-nemo-hymt3.mt]

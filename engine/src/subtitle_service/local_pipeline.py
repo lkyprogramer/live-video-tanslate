@@ -250,6 +250,7 @@ class _PendingAudio:
     dedup_before_sample: int = 0
     best_draft_ja: str = ""
     best_draft_end_sample: int = 0
+    cut_reason: str = "vad_natural"
 
 
 def _guard_final_against_draft(
@@ -314,10 +315,20 @@ def vad_segments(vad, frame):
 class _SmartSegmenter:
     """Silero VAD wrapper with absolute-sample ring buffer, zero-loss splitting, and left overlap."""
 
-    def __init__(self, vad, *, max_segment_s: float = 0.0, overlap_ms: int = 350):
+    def __init__(
+        self,
+        vad,
+        *,
+        max_segment_s: float = 0.0,
+        overlap_ms: int = 350,
+        vad_preroll_ms: int = 200,
+        vad_postroll_ms: int = 100,
+    ):
         self.vad = vad
         self.max_segment_samples = int(round(max_segment_s * RATE)) if max_segment_s > 0 else 0
         self.overlap_samples = int(round(overlap_ms * RATE / 1000.0))
+        self.preroll_samples = int(round(max(0, vad_preroll_ms) * RATE / 1000.0))
+        self.postroll_samples = int(round(max(0, vad_postroll_ms) * RATE / 1000.0))
         self.total_samples = 0
         self._pcm_chunks: deque[np.ndarray] = deque()
         self._buf_origin = 0
@@ -395,20 +406,45 @@ class _SmartSegmenter:
             seg_samples = np.asarray(segment.samples, dtype=np.float32)
             self.vad.pop()
             seg_end = seg_start + len(seg_samples)
+            emitted_end = seg_end
             if self._burst_cut_sample > seg_start:
                 if seg_end > self._burst_cut_sample:
-                    tail_start = max(seg_start, self._burst_cut_sample - self.overlap_samples)
-                    out.append(
-                        _EmittedChunk(
-                            tail_start,
-                            seg_samples[tail_start - seg_start :],
-                            dedup_before_sample=self._burst_cut_sample,
-                            cut_reason="vad_tail",
+                    tail_start = max(self._buf_origin, seg_start, self._burst_cut_sample - self.overlap_samples)
+                    tail_end = min(self.total_samples, seg_end + self.postroll_samples)
+                    if tail_end > seg_end:
+                        tail_pcm = self._slice_pcm(tail_start, tail_end)
+                        if len(tail_pcm) == 0:
+                            tail_start = max(seg_start, self._burst_cut_sample - self.overlap_samples)
+                            tail_pcm = seg_samples[max(0, tail_start - seg_start) :]
+                    else:
+                        tail_start = max(seg_start, self._burst_cut_sample - self.overlap_samples)
+                        tail_pcm = seg_samples[max(0, tail_start - seg_start) :]
+                    if len(tail_pcm) > 0:
+                        out.append(
+                            _EmittedChunk(
+                                tail_start,
+                                tail_pcm,
+                                dedup_before_sample=self._burst_cut_sample,
+                                cut_reason="vad_tail",
+                            )
                         )
-                    )
+                        emitted_end = max(emitted_end, tail_start + len(tail_pcm))
             elif seg_end > seg_start:
-                out.append(_EmittedChunk(seg_start, seg_samples, 0, "vad_natural"))
-            self._last_emitted_end = max(self._last_emitted_end, seg_end)
+                emit_start = max(self._buf_origin, self._last_emitted_end, seg_start - self.preroll_samples)
+                emit_end = min(self.total_samples, seg_end + self.postroll_samples)
+                if emit_start == seg_start and emit_end == seg_end:
+                    seg_pcm = seg_samples
+                elif emit_end > emit_start:
+                    seg_pcm = self._slice_pcm(emit_start, emit_end)
+                    if len(seg_pcm) == 0:
+                        emit_start = seg_start
+                        seg_pcm = seg_samples
+                else:
+                    seg_pcm = np.empty(0, dtype=np.float32)
+                if len(seg_pcm) > 0:
+                    out.append(_EmittedChunk(emit_start, seg_pcm, 0, "vad_natural"))
+                    emitted_end = max(emitted_end, emit_start + len(seg_pcm))
+            self._last_emitted_end = max(self._last_emitted_end, emitted_end)
             self._burst_cut_sample = 0
             self._speech_origin = None
             self._last_draft_end = 0
@@ -444,7 +480,11 @@ class _SmartSegmenter:
                 self._speech_origin = None
                 self._burst_cut_sample = 0
                 self._last_draft_end = 0
-                self._trim_ring(max(self._last_emitted_end, self.total_samples - int(1.0 * RATE)))
+                keep_floor = max(
+                    self._last_emitted_end - self.preroll_samples,
+                    self.total_samples - int(1.5 * RATE),
+                )
+                self._trim_ring(max(0, keep_floor))
         else:
             self._speech_origin = None
             self._burst_cut_sample = 0
@@ -654,6 +694,53 @@ class Qwen3AsrRecognizer:
         return _collapse_repetition(raw)
 
 
+WATERMARK_GUARD_SAMPLES = int(0.08 * RATE)
+WATERMARK_FALLBACK_SLACK_SAMPLES = int(0.24 * RATE)
+
+
+def _effective_dedup_sample(
+    *,
+    start_sample: int,
+    dedup_before_sample: int,
+    prev_last_tok_sample: int | None = None,
+) -> int:
+    if dedup_before_sample <= 0:
+        return 0
+    if prev_last_tok_sample is None:
+        return dedup_before_sample
+    if prev_last_tok_sample > 0:
+        return min(dedup_before_sample, prev_last_tok_sample + WATERMARK_GUARD_SAMPLES)
+    return max(start_sample, dedup_before_sample - WATERMARK_FALLBACK_SLACK_SAMPLES)
+
+
+def _filter_tokens_by_sample_with_watermark(
+    tokens: list[tuple[float, float, str]],
+    *,
+    start_sample: int,
+    dedup_before_sample: int,
+    pad_s: float,
+) -> tuple[str, int]:
+    """Keep tokens whose midpoint >= dedup_before_sample and return (text, last_token_end_sample)."""
+    if not tokens:
+        return "", 0
+    timed = [
+        (txt, start_sample + int(round(((st + en) * 0.5 - pad_s) * RATE)))
+        for st, en, txt in tokens
+    ]
+    if dedup_before_sample <= 0:
+        joined = "".join(t[0] for t in timed).strip()
+        last_tok = max(0, max(t[1] for t in timed)) if _has_meaningful_ja(joined) else 0
+        return joined, last_tok
+    kept = [(txt, abs_mid) for txt, abs_mid in timed if abs_mid >= dedup_before_sample]
+    if not kept:
+        return "", 0
+    joined = "".join(txt for txt, _ in kept).strip()
+    if len(kept) < len(timed):
+        joined = joined.lstrip("、。．，？！?! \u3000")
+    last_tok = max(0, max(abs_mid for _, abs_mid in kept)) if _has_meaningful_ja(joined) else 0
+    return joined, last_tok
+
+
 def _filter_tokens_by_sample(
     tokens: list[tuple[float, float, str]],
     *,
@@ -662,20 +749,30 @@ def _filter_tokens_by_sample(
     pad_s: float,
 ) -> str:
     """Keep tokens whose midpoint falls at or after dedup_before_sample on the absolute PCM axis."""
-    if dedup_before_sample <= 0 or not tokens:
-        return "".join(t[2] for t in tokens).strip()
-    kept: list[str] = []
-    trimmed_any = False
-    for st, en, txt in tokens:
-        abs_mid = start_sample + int(round(((st + en) * 0.5 - pad_s) * RATE))
-        if abs_mid >= dedup_before_sample:
-            kept.append(txt)
-        else:
-            trimmed_any = True
-    joined = "".join(kept).strip()
-    if trimmed_any:
-        joined = joined.lstrip("、。．，？！?! \u3000")
-    return joined
+    text, _ = _filter_tokens_by_sample_with_watermark(
+        tokens,
+        start_sample=start_sample,
+        dedup_before_sample=dedup_before_sample,
+        pad_s=pad_s,
+    )
+    return text
+
+
+def _is_isolated_single_char_tail(
+    text: str,
+    *,
+    cut_reason: str,
+    dedup_before_sample: int,
+) -> bool:
+    """Suppress isolated 1-kana residue at a trimmed vad_tail boundary (e.g. 'よ。', 'か。', 'い。')."""
+    if cut_reason != "vad_tail" or dedup_before_sample <= 0 or not text:
+        return False
+    norm = _NON_SPEECH_STRIP.sub("", text)
+    if len(norm) != 1 or not _KANA.fullmatch(norm):
+        return False
+    if any(ch in text for ch in ("?", "？", "!", "！")):
+        return False
+    return True
 
 
 class _AneFallback(Exception):
@@ -762,6 +859,7 @@ class NeMoAneBridge:
         self._handle = handle
         self._retired_logged = False
         self.last_timings: dict | None = None
+        self.last_token_end_sample: int = 0
 
     @property
     def retired(self) -> bool:
@@ -784,7 +882,10 @@ class NeMoAneBridge:
         cancel_event: threading.Event | None = None,
         start_sample: int = 0,
         dedup_before_sample: int = 0,
+        prev_last_tok_sample: int | None = None,
+        prev_ja: str = "",
     ) -> str:
+        self.last_token_end_sample = 0
         if self.retired:
             raise _AneFallback(-2)
         audio = np.ascontiguousarray(samples, dtype=np.float32)
@@ -832,26 +933,44 @@ class NeMoAneBridge:
         text = ""
         used_timed_filter = False
         cnt = min(int(n_toks.value), max_toks)
-        if dedup_before_sample > 0 and cnt > 0:
+        tok_abs = [int(toks[i].frame) * 1280 - pad_samples + start_sample for i in range(cnt)]
+        effective_cut = _effective_dedup_sample(
+            start_sample=start_sample,
+            dedup_before_sample=dedup_before_sample,
+            prev_last_tok_sample=prev_last_tok_sample,
+        )
+        kept_abs: list[int] = []
+        if effective_cut > 0 and cnt > 0:
             used_timed_filter = True
-            kept_ids = [
-                toks[i].token_id
+            kept_pairs = [
+                (int(toks[i].token_id), tok_abs[i])
                 for i in range(cnt)
-                if (toks[i].frame * 1280 - pad_samples + start_sample) >= dedup_before_sample
+                if tok_abs[i] >= effective_cut
             ]
-            if not kept_ids:
+            if not kept_pairs:
+                self.last_token_end_sample = 0
                 return ""
+            kept_ids = [p[0] for p in kept_pairs]
+            kept_abs = [p[1] for p in kept_pairs]
             arr = (ctypes.c_int32 * len(kept_ids))(*kept_ids)
             detok_buf = ctypes.create_string_buffer(8192)
             if self._lib.nemo_ane_detokenize(self._handle, arr, len(kept_ids), detok_buf, 8192) == 0:
                 text = detok_buf.value.decode("utf-8", "replace").strip()
                 if len(kept_ids) < cnt:
                     text = text.lstrip("、。．，？！?! \u3000")
-        if not used_timed_filter and not text:
+        else:
             text = out_buf.value.decode("utf-8", "replace").strip()
+            kept_abs = tok_abs
+        if dedup_before_sample > 0 and prev_ja and text:
+            text = _dedup_boundary_ja(prev_ja, text)
         if text in ("ピッ!", "ピッ", "ピッ。"):
+            self.last_token_end_sample = 0
             return ""
-        return _collapse_repetition(text)
+        text = _collapse_repetition(text)
+        self.last_token_end_sample = (
+            max(0, max(kept_abs)) if (kept_abs and _has_meaningful_ja(text)) else 0
+        )
+        return text
 
     def close(self):
         if getattr(self, "_handle", None):
@@ -889,6 +1008,8 @@ class SpeechCppNeMoRecognizer:
             "backend": "uninitialized",
             "fallback_reason": None,
             "bgm_filtered": None,
+            "last_token_end_sample": 0,
+            "effective_cut_sample": 0,
             "timings": None,
         }
         if self._device == "ane":
@@ -1019,11 +1140,15 @@ class SpeechCppNeMoRecognizer:
         cancel_event: threading.Event | None = None,
         start_sample: int = 0,
         dedup_before_sample: int = 0,
+        prev_last_tok_sample: int | None = None,
+        prev_ja: str = "",
         decoding_override: str | None = None,
         pad_ms_override: int | None = None,
         gpu_lock=None,
     ):
         if self._model is None or (cancel_event is not None and cancel_event.is_set()):
+            if isinstance(getattr(self, "last_decode_meta", None), dict):
+                self.last_decode_meta["last_token_end_sample"] = 0
             return ""
         pad_samples = (
             int(round(pad_ms_override * RATE / 1000.0))
@@ -1040,6 +1165,11 @@ class SpeechCppNeMoRecognizer:
             start_sample=start_sample,
             dedup_before_sample=dedup_before_sample,
         )
+        effective_cut = _effective_dedup_sample(
+            start_sample=start_sample,
+            dedup_before_sample=dedup_before_sample,
+            prev_last_tok_sample=prev_last_tok_sample,
+        )
         fallback_reason: str | None = None
         if self._device == "ane":
             ane = getattr(self, "_ane", None)
@@ -1052,17 +1182,26 @@ class SpeechCppNeMoRecognizer:
                         cancel_event=cancel_event,
                         start_sample=start_sample,
                         dedup_before_sample=dedup_before_sample,
+                        prev_last_tok_sample=prev_last_tok_sample,
+                        prev_ja=prev_ja,
                     )
                     text_ane, bgm_reason = filter_bgm_hallucination(
                         text_ane,
                         owned_audio,
                         speech_gate=self._get_speech_gate(),
                     )
+                    last_tok = (
+                        int(getattr(ane, "last_token_end_sample", 0) or 0)
+                        if _has_meaningful_ja(text_ane)
+                        else 0
+                    )
                     self.last_decode_meta = {
                         "backend": "ane",
                         "decoding": decoding_str,
                         "fallback_reason": None,
                         "bgm_filtered": bgm_reason,
+                        "last_token_end_sample": last_tok,
+                        "effective_cut_sample": effective_cut,
                         "timings": getattr(ane, "last_timings", None),
                     }
                     return text_ane
@@ -1079,9 +1218,12 @@ class SpeechCppNeMoRecognizer:
                     else (getattr(self, "_ane_init_fallback_reason", None) or "ane_unavailable")
                 )
         unpadded_audio = audio
+        want_timestamps = dedup_before_sample > 0 or prev_last_tok_sample is not None
         lock_ctx = gpu_lock if (gpu_lock is not None and self._fallback_device == "gpu") else nullcontext()
         with lock_ctx:
             if cancel_event is not None and cancel_event.is_set():
+                if isinstance(getattr(self, "last_decode_meta", None), dict):
+                    self.last_decode_meta["last_token_end_sample"] = 0
                 return ""
             if pad_samples > 0:
                 pad = np.zeros(pad_samples, dtype=np.float32)
@@ -1094,7 +1236,7 @@ class SpeechCppNeMoRecognizer:
                 self._check_status("set_decoding", self._lib.speech_request_set_string(req, self._OPT_DECODING, cpp_decoding_bytes))
                 if self._fallback_device == "gpu":
                     self._check_status("set_decode_on_cpu", self._lib.speech_request_set_bool(req, self._OPT_DECODE_ON_CPU, 1))
-                if dedup_before_sample > 0:
+                if want_timestamps:
                     self._check_status("set_timestamps", self._lib.speech_request_set_bool(req, self._OPT_TIMESTAMPS, 1))
                 cb = None
                 if cancel_event is not None:
@@ -1102,32 +1244,44 @@ class SpeechCppNeMoRecognizer:
                     self._check_status("set_progress", self._lib.speech_request_set_progress(req, cb, None))
                 status = self._check_status("transcribe", self._lib.speech_transcribe(req))
                 if status == self._SPEECH_CANCELLED or (cancel_event is not None and cancel_event.is_set()):
+                    if isinstance(getattr(self, "last_decode_meta", None), dict):
+                        self.last_decode_meta["last_token_end_sample"] = 0
                     return ""
                 res = self._lib.speech_request_result(req)
                 if not res:
                     raise BackendError("backend_error")
                 text = ""
                 used_timed_filter = False
-                if dedup_before_sample > 0 and not self._lib.speech_result_untimed(res):
+                last_tok = 0
+                toks: list[tuple[float, float, str]] = []
+                if want_timestamps and not self._lib.speech_result_untimed(res):
                     tok_count = int(self._lib.speech_result_token_count(res))
                     if tok_count > 0:
-                        toks: list[tuple[float, float, str]] = []
                         st = ctypes.c_double()
                         en = ctypes.c_double()
                         tp = ctypes.c_char_p()
                         for idx in range(tok_count):
                             if self._lib.speech_result_token(res, idx, ctypes.byref(st), ctypes.byref(en), ctypes.byref(tp)) == 0:
                                 toks.append((float(st.value), float(en.value), tp.value.decode("utf-8", "replace") if tp.value else ""))
-                        used_timed_filter = True
-                        text = _filter_tokens_by_sample(
-                            toks,
-                            start_sample=start_sample,
-                            dedup_before_sample=dedup_before_sample,
-                            pad_s=pad_s,
-                        )
-                if not used_timed_filter and not text:
+                if effective_cut > 0 and toks:
+                    used_timed_filter = True
+                    text, last_tok = _filter_tokens_by_sample_with_watermark(
+                        toks,
+                        start_sample=start_sample,
+                        dedup_before_sample=effective_cut,
+                        pad_s=pad_s,
+                    )
+                else:
                     raw = self._lib.speech_result_text(res)
                     text = raw.decode("utf-8", "replace").strip() if raw else ""
+                    if toks and _has_meaningful_ja(text):
+                        all_abs = [
+                            start_sample + int(round(((st + en) * 0.5 - pad_s) * RATE))
+                            for st, en, _ in toks
+                        ]
+                        last_tok = max(0, max(all_abs))
+                if dedup_before_sample > 0 and prev_ja and text:
+                    text = _dedup_boundary_ja(prev_ja, text)
                 if text in ("ピッ!", "ピッ", "ピッ。"):
                     text = ""
                 else:
@@ -1138,11 +1292,15 @@ class SpeechCppNeMoRecognizer:
                     gate_audio,
                     speech_gate=self._get_speech_gate(),
                 )
+                if not _has_meaningful_ja(text):
+                    last_tok = 0
                 self.last_decode_meta = {
                     "backend": f"speech_cpp_{self._fallback_device}",
                     "decoding": decoding_str,
                     "fallback_reason": fallback_reason,
                     "bgm_filtered": bgm_reason,
+                    "last_token_end_sample": last_tok,
+                    "effective_cut_sample": effective_cut,
                     "timings": None,
                 }
                 return text
@@ -2058,6 +2216,8 @@ class LocalSession:
             vad,
             max_segment_s=getattr(backend.profile.asr, "max_segment_s", 0.0),
             overlap_ms=getattr(backend.profile.asr, "overlap_ms", 350),
+            vad_preroll_ms=getattr(backend.profile.asr, "vad_preroll_ms", 200),
+            vad_postroll_ms=getattr(backend.profile.asr, "vad_postroll_ms", 100),
         )
         self.translation = translation
         self.emit = emit
@@ -2068,6 +2228,7 @@ class LocalSession:
         self.record = record
         self.segment_ids = count(1)
         self._last_ja = ""
+        self._last_asr_tok_sample = 0
         self._delta_tasks: set[asyncio.Task] = set()
         self._draft_interval_s = float(getattr(backend.profile.asr, "draft_interval_s", 0.0))
         self._pending_draft: _DraftSnapshot | None = None
@@ -2205,6 +2366,23 @@ class LocalSession:
             fields["ane_timings"] = meta["timings"]
         return fields
 
+    def _prepare_asr_watermark(self, dedup_before_sample: int) -> tuple[int, str]:
+        if dedup_before_sample == 0:
+            self._last_asr_tok_sample = 0
+            return 0, ""
+        return self._last_asr_tok_sample, self._last_ja
+
+    def _commit_asr_watermark(self, item: _PendingAudio, text: str) -> None:
+        meta = getattr(self.backend.recognizer, "last_decode_meta", None)
+        tok_end = int(meta.get("last_token_end_sample", 0) or 0) if isinstance(meta, dict) else 0
+        if _has_meaningful_ja(text):
+            self._last_ja = text
+            self._last_asr_tok_sample = 0 if item.cut_reason in ("vad_tail", "vad_natural") else tok_end
+        else:
+            self._last_asr_tok_sample = 0
+            if item.dedup_before_sample == 0:
+                self._last_ja = ""
+
     def _record_draft_candidate(self, snap: _DraftSnapshot, draft_ja: str) -> None:
         if not _has_meaningful_ja(draft_ja):
             return
@@ -2225,6 +2403,8 @@ class LocalSession:
         span: dict,
         *,
         gpu_lock=None,
+        prev_last_tok_sample: int = 0,
+        prev_ja: str = "",
     ) -> str:
         raw_text = text
         guard_action = "none"
@@ -2236,12 +2416,14 @@ class LocalSession:
             threshold = max(4, int(len(draft_norm) * 0.55))
             if len(draft_norm) >= 6 and len(final_norm) < threshold:
                 if self.backend.uses_speech_cpp_asr:
-                    retry_beam = lambda s=item: _call_with_cancel(
+                    retry_beam = lambda s=item, pt=prev_last_tok_sample, pj=prev_ja: _call_with_cancel(
                         self.backend.recognizer.decode,
                         s.samples,
                         cancel_event=self.cancelled,
                         start_sample=s.start_sample,
                         dedup_before_sample=s.dedup_before_sample,
+                        prev_last_tok_sample=pt,
+                        prev_ja=pj,
                         decoding_override="beam",
                         gpu_lock=gpu_lock,
                     )
@@ -2279,17 +2461,25 @@ class LocalSession:
                         text = ""
                         guard_action = "none"
                         bgm_filtered = "bgm_low_speech_prob"
+        isolated_tail = _is_isolated_single_char_tail(
+            text,
+            cut_reason=item.cut_reason,
+            dedup_before_sample=item.dedup_before_sample,
+        )
+        if isolated_tail:
+            text = ""
         meaningful = _has_meaningful_ja(text)
         extra = self._asr_trace_fields()
         if guard_action != "none":
             extra["draft_guard"] = guard_action
-        if bgm_filtered and not text:
+        if isolated_tail:
+            extra["mt_skipped"] = "isolated_tail"
+        elif bgm_filtered and not text:
             extra["bgm_filtered"] = str(bgm_filtered)
             extra["mt_skipped"] = str(bgm_filtered)
         elif text and not meaningful:
             extra["mt_skipped"] = "punct_only"
-        if meaningful:
-            self._last_ja = text
+        self._commit_asr_watermark(item, text)
         if self.record:
             self.record("asr_end", text_ja=text, raw_text_ja=raw_text, **span, **extra)
         return text if meaningful else ""
@@ -2384,30 +2574,42 @@ class LocalSession:
                 span = {"segment_id": item.segment_id, "start_sample": item.start_sample, "end_sample": item.end_sample}
                 if self.record:
                     self.record("asr_start", **span)
+                prev_tok, prev_ja = self._prepare_asr_watermark(item.dedup_before_sample)
                 self.asr_work = loop.run_in_executor(
                     self.backend.asr_pool,
-                    lambda s=item: _call_with_cancel(
+                    lambda s=item, pt=prev_tok, pj=prev_ja: _call_with_cancel(
                         self.backend.recognizer.decode,
                         s.samples,
                         cancel_event=self.cancelled,
                         start_sample=s.start_sample,
                         dedup_before_sample=s.dedup_before_sample,
+                        prev_last_tok_sample=pt,
+                        prev_ja=pj,
                     ),
                 )
                 text = await asyncio.shield(self.asr_work)
                 if self.cancelled.is_set():
                     break
+                raw_text = text
+                isolated_tail = _is_isolated_single_char_tail(
+                    text,
+                    cut_reason=item.cut_reason,
+                    dedup_before_sample=item.dedup_before_sample,
+                )
+                if isolated_tail:
+                    text = ""
                 meaningful = _has_meaningful_ja(text)
-                if meaningful:
-                    self._last_ja = text
+                self._commit_asr_watermark(item, text)
                 if self.record:
                     extra = self._asr_trace_fields()
                     bgm_filtered = extra.get("bgm_filtered")
-                    if bgm_filtered and not text:
+                    if isolated_tail:
+                        extra["mt_skipped"] = "isolated_tail"
+                    elif bgm_filtered and not text:
                         extra["mt_skipped"] = str(bgm_filtered)
                     elif text and not meaningful:
                         extra["mt_skipped"] = "punct_only"
-                    self.record("asr_end", text_ja=text, **span, **extra)
+                    self.record("asr_end", text_ja=text, raw_text_ja=raw_text, **span, **extra)
                 if meaningful:
                     self._enqueue_segment(RecognizedSegment(item.segment_id, item.start_sample, item.end_sample, text))
             await self.pending.put(None)
@@ -2430,21 +2632,32 @@ class LocalSession:
                     span = {"segment_id": item.segment_id, "start_sample": item.start_sample, "end_sample": item.end_sample}
                     if self.record:
                         self.record("asr_start", **span)
+                    prev_tok, prev_ja = self._prepare_asr_watermark(item.dedup_before_sample)
                     self.asr_work = loop.run_in_executor(
                         self.backend.asr_pool,
-                        lambda s=item: _call_with_cancel(
+                        lambda s=item, pt=prev_tok, pj=prev_ja: _call_with_cancel(
                             self.backend.recognizer.decode,
                             s.samples,
                             cancel_event=self.cancelled,
                             start_sample=s.start_sample,
                             dedup_before_sample=s.dedup_before_sample,
+                            prev_last_tok_sample=pt,
+                            prev_ja=pj,
                             gpu_lock=gpu_lock,
                         ),
                     )
                     text = await asyncio.shield(self.asr_work)
                     if self.cancelled.is_set():
                         break
-                    text = await self._finalize_asr_result(loop, item, text, span, gpu_lock=gpu_lock)
+                    text = await self._finalize_asr_result(
+                        loop,
+                        item,
+                        text,
+                        span,
+                        gpu_lock=gpu_lock,
+                        prev_last_tok_sample=prev_tok,
+                        prev_ja=prev_ja,
+                    )
                     if self.cancelled.is_set():
                         break
                     if text:
@@ -2465,14 +2678,18 @@ class LocalSession:
                     if self.cancelled.is_set():
                         break
                     draft_gen, draft_cancel = self._begin_draft_token()
+                    draft_prev_tok = self._last_asr_tok_sample if snap.dedup_before_sample > 0 else 0
+                    draft_prev_ja = self._last_ja if snap.dedup_before_sample > 0 else ""
                     self.asr_work = loop.run_in_executor(
                         self.backend.asr_pool,
-                        lambda s=snap, ev=draft_cancel: _call_with_cancel(
+                        lambda s=snap, ev=draft_cancel, pt=draft_prev_tok, pj=draft_prev_ja: _call_with_cancel(
                             self.backend.recognizer.decode,
                             s.samples,
                             cancel_event=ev,
                             start_sample=s.start_sample,
                             dedup_before_sample=s.dedup_before_sample,
+                            prev_last_tok_sample=pt,
+                            prev_ja=pj,
                             decoding_override="greedy",
                             pad_ms_override=350,
                             gpu_lock=gpu_lock,
@@ -2603,15 +2820,22 @@ class LocalSession:
                     span = {"segment_id": item.segment_id, "start_sample": item.start_sample, "end_sample": item.end_sample}
                     if self.record:
                         self.record("asr_start", **span)
+                    prev_tok, prev_ja = (
+                        self._prepare_asr_watermark(item.dedup_before_sample)
+                        if self.backend.uses_speech_cpp_asr
+                        else (0, "")
+                    )
                     if self.backend.uses_speech_cpp_asr:
                         self.asr_work = loop.run_in_executor(
                             self.backend.asr_pool,
-                            lambda s=item: _call_with_cancel(
+                            lambda s=item, pt=prev_tok, pj=prev_ja: _call_with_cancel(
                                 self.backend.recognizer.decode,
                                 s.samples,
                                 cancel_event=self.cancelled,
                                 start_sample=s.start_sample,
                                 dedup_before_sample=s.dedup_before_sample,
+                                prev_last_tok_sample=pt,
+                                prev_ja=pj,
                             ),
                         )
                     else:
@@ -2626,7 +2850,14 @@ class LocalSession:
                         break
                     if not self.backend.uses_speech_cpp_asr and item.has_overlap and self._last_ja and text:
                         text = _dedup_boundary_ja(self._last_ja, text)
-                    text = await self._finalize_asr_result(loop, item, text, span)
+                    text = await self._finalize_asr_result(
+                        loop,
+                        item,
+                        text,
+                        span,
+                        prev_last_tok_sample=prev_tok,
+                        prev_ja=prev_ja,
+                    )
                     if self.cancelled.is_set():
                         break
                     if text:
@@ -2645,14 +2876,18 @@ class LocalSession:
                     if self.cancelled.is_set():
                         break
                     draft_gen, draft_cancel = self._begin_draft_token()
+                    draft_prev_tok = self._last_asr_tok_sample if snap.dedup_before_sample > 0 else 0
+                    draft_prev_ja = self._last_ja if snap.dedup_before_sample > 0 else ""
                     self.asr_work = loop.run_in_executor(
                         self.backend.asr_pool,
-                        lambda s=snap, ev=draft_cancel: _call_with_cancel(
+                        lambda s=snap, ev=draft_cancel, pt=draft_prev_tok, pj=draft_prev_ja: _call_with_cancel(
                             self.backend.recognizer.decode,
                             s.samples,
                             cancel_event=ev,
                             start_sample=s.start_sample,
                             dedup_before_sample=s.dedup_before_sample,
+                            prev_last_tok_sample=pt,
+                            prev_ja=pj,
                             decoding_override="greedy",
                             pad_ms_override=350,
                         ),
@@ -2792,6 +3027,7 @@ class LocalSession:
                 chunk.dedup_before_sample,
                 best_draft[2] if attach_draft else "",
                 best_draft[1] if attach_draft else 0,
+                chunk.cut_reason,
             )
             if self._use_gpu_serial or self._use_ane_parallel:
                 dur = len(samples) / RATE
