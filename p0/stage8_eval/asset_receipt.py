@@ -136,6 +136,28 @@ def model_receipt(manifest: dict, profile_path: Path, profile_id: str, *,
             if speaker_enabled:
                 result["speaker_directory"] = speaker_dir.relative_to(cache).as_posix()
                 result["speaker_artifacts"] = speaker_artifacts
+            refiner_cfg = getattr(profile, "refiner", None)
+            refiner_enabled = bool(refiner_cfg is not None and refiner_cfg.enabled)
+            if refiner_enabled:
+                from subtitle_service.cohere_asr.refiner import REQUIRED_SNAPSHOT_FILES, quant_cache_filename
+
+                if backend.refiner_path is None:
+                    raise ValueError("Selected profile requires Cohere refiner assets")
+                refiner_files = {fname: fp.file(backend.refiner_path / fname) for fname in REQUIRED_SNAPSHOT_FILES}
+                result["refiner_snapshot"] = backend.refiner_path.relative_to(cache).as_posix()
+                result["refiner_revision"] = refiner_cfg.model_revision
+                result["refiner_quant_mode"] = refiner_cfg.quant_mode
+                result["refiner_compute_dtype"] = refiner_cfg.compute_dtype
+                result["refiner_files"] = refiner_files
+                result["refiner_tokenizer_sha256"] = refiner_files["tokenizer.json"]
+                if backend.refiner_quant_dir is not None:
+                    qname = quant_cache_filename(
+                        backend.refiner_path, refiner_cfg.quant_mode, refiner_cfg.compute_dtype
+                    )
+                    qpath = backend.refiner_quant_dir / qname
+                    if qpath.is_file():
+                        result["refiner_quant_file"] = qpath.relative_to(cache).as_posix()
+                        result["refiner_quant_sha256"] = fp.file(qpath)
             if not receipt_matches_manifest(result, manifest):
                 raise ValueError("Resolved model assets do not match frozen manifest")
             result["status"] = "VERIFIED"
@@ -234,6 +256,57 @@ def _receipt_files_consistent(receipt: dict) -> bool:
             return False
     elif receipt.get("speaker_artifacts") is not None:
         return False
+    refiner_snapshot = receipt.get("refiner_snapshot")
+    if refiner_snapshot is not None:
+        if not isinstance(refiner_snapshot, str) or not refiner_snapshot:
+            return False
+        refiner_files = {
+            key.removeprefix(refiner_snapshot + "/"): item["sha256"]
+            for key, item in files.items()
+            if key.startswith(refiner_snapshot + "/")
+        }
+        if (
+            not refiner_files
+            or refiner_files != receipt.get("refiner_files")
+            or refiner_files.get("tokenizer.json") != receipt.get("refiner_tokenizer_sha256")
+            or set(refiner_files) != {"config.json", "processor_config.json", "tokenizer.json", "model.safetensors"}
+            or receipt.get("refiner_quant_mode") not in {"q4", "q8-q6"}
+            or receipt.get("refiner_compute_dtype") not in {"float16", "bfloat16"}
+        ):
+            return False
+        qfile = receipt.get("refiner_quant_file")
+        if qfile is not None:
+            from subtitle_service.cohere_asr.refiner import quant_cache_filename
+
+            expected_qname = quant_cache_filename(
+                Path(refiner_snapshot),
+                receipt["refiner_quant_mode"],
+                receipt["refiner_compute_dtype"],
+            )
+            if (
+                not isinstance(qfile, str)
+                or qfile != f"cohere-asr/quantized/{expected_qname}"
+                or qfile not in files
+                or not isinstance(receipt.get("refiner_quant_sha256"), str)
+                or len(receipt["refiner_quant_sha256"]) != 64
+                or files[qfile]["sha256"] != receipt.get("refiner_quant_sha256")
+            ):
+                return False
+        elif receipt.get("refiner_quant_sha256") is not None:
+            return False
+    elif any(
+        receipt.get(field) is not None
+        for field in (
+            "refiner_files",
+            "refiner_revision",
+            "refiner_quant_mode",
+            "refiner_compute_dtype",
+            "refiner_tokenizer_sha256",
+            "refiner_quant_file",
+            "refiner_quant_sha256",
+        )
+    ):
+        return False
     return (asr_artifacts == receipt.get("asr_artifacts") and native == receipt.get("native")
             and vad == receipt.get("vad_sha256") and files[asr_file]["sha256"] == receipt.get("asr_tokenizer_sha256")
             and (ane_dir is not None) == (receipt.get("asr_key") == "nemo-baseline"))
@@ -288,6 +361,34 @@ def receipt_matches_manifest(receipt: dict, manifest: dict) -> bool:
         if speaker_model is None or not matching_assets(speaker_model, speaker_observed):
             return False
         if {Path(a["path"]).name for a in speaker_model["artifacts"]} != {"speaker.mlmodelc", "libspeaker_coreml.dylib"}:
+            return False
+    has_refiner_receipt = receipt.get("refiner_snapshot") is not None
+    has_refiner_manifest = roles.get("asr_refiner") is not None
+    if has_refiner_receipt != has_refiner_manifest:
+        return False
+    if has_refiner_receipt:
+        refiner_model = models.get(roles["asr_refiner"])
+        refiner_observed = receipt.get("refiner_files") or {}
+        if (
+            refiner_model is None
+            or receipt.get("refiner_revision") != refiner_model.get("revision")
+            or not receipt.get("refiner_tokenizer_sha256")
+            or receipt["refiner_tokenizer_sha256"] != refiner_model.get("tokenizer_sha256")
+            or not matching_assets(refiner_model, refiner_observed)
+            or {Path(a["path"]).name for a in refiner_model["artifacts"]} != set(refiner_observed)
+        ):
+            return False
+        expected_qmode = refiner_model.get("quant_mode")
+        if expected_qmode is not None and receipt.get("refiner_quant_mode") != expected_qmode:
+            return False
+        expected_cdtype = refiner_model.get("compute_dtype")
+        if expected_cdtype is not None and receipt.get("refiner_compute_dtype") != expected_cdtype:
+            return False
+        # Bidirectional quant cache check: any materialized pre-quantized cache loaded at
+        # runtime must match the frozen manifest quant_sha256, and vice versa.
+        expected_qsha = refiner_model.get("quant_sha256")
+        observed_qsha = receipt.get("refiner_quant_sha256")
+        if (expected_qsha is not None or observed_qsha is not None) and observed_qsha != expected_qsha:
             return False
     return (matching_assets(asr, asr_observed) and matching_assets(mt, mt_observed)
             and {Path(a["path"]).name for a in asr["artifacts"]} == set(asr_observed)

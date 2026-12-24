@@ -29,6 +29,11 @@ from .speaker_tracker import (
     WeSpeakerCoreMlBridge,
     format_mt_source_ja,
 )
+from .cohere_asr.refiner import (
+    REQUIRED_SNAPSHOT_FILES as COHERE_REQUIRED_FILES,
+    RefinerWindow,
+    RefinerWindowAccumulator,
+)
 from .mt_cache_contract import (
     canonical_messages,
     canonical_prompt_ids,
@@ -2399,12 +2404,28 @@ class LocalBackend:
             self.wespeaker_dir / WeSpeakerCoreMlBridge.MODEL_DIR_NAME if self.uses_speaker_tracker else None
         )
         self.speaker_bridge = None
+        refiner_cfg = getattr(profile, "refiner", None)
+        self.refiner_cfg = refiner_cfg
+        self.uses_cohere_refiner = bool(refiner_cfg is not None and refiner_cfg.enabled)
+        self.refiner_dir = cache / "cohere-asr"
+        self.refiner_path = (
+            self.refiner_dir / "models--CohereLabs--cohere-transcribe-2.0/snapshots" / refiner_cfg.model_revision
+            if self.uses_cohere_refiner
+            else None
+        )
+        self.refiner_quant_dir = self.refiner_dir / "quantized" if self.uses_cohere_refiner else None
+        self.refiner = None
         extra_missing = []
         if self.uses_speaker_tracker:
             if not self.speaker_dylib_path.is_file():
                 extra_missing.append(self.speaker_dylib_path)
             if not self.speaker_model_path.is_dir():
                 extra_missing.append(self.speaker_model_path)
+        if self.uses_cohere_refiner and self.refiner_path is not None:
+            for fname in COHERE_REQUIRED_FILES:
+                fpath = self.refiner_path / fname
+                if not fpath.is_file():
+                    extra_missing.append(fpath)
         self.missing = [f for f in (*asr_files, self.vad_path, *mt_files) if not f.is_file()] + extra_missing
         self.vad_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="subtitle-vad")
         self.asr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="subtitle-asr")
@@ -2466,6 +2487,21 @@ class LocalBackend:
                 )
             else:
                 self.translator = await loop.run_in_executor(self.mt_pool, HyTranslator, self.mt_path)
+            if self.uses_cohere_refiner and self.refiner is None:
+                from .cohere_asr.refiner import CohereLongWindowRefiner
+
+                rcfg = self.refiner_cfg
+                self.refiner = await loop.run_in_executor(
+                    self.mt_pool,
+                    lambda: CohereLongWindowRefiner(
+                        self.refiner_path,
+                        self.refiner_quant_dir,
+                        quant_mode=rcfg.quant_mode,
+                        compute_dtype=rcfg.compute_dtype,
+                        language=rcfg.language,
+                        transcript_mode=rcfg.transcript_mode,
+                    ),
+                )
 
     async def open(self, emit, *, record=None):
         await self.warmup()
@@ -2476,6 +2512,9 @@ class LocalBackend:
         return LocalSession(self, vad, translation, emit, record)
 
     async def aclose(self):
+        if self.refiner is not None and hasattr(self.refiner, "close"):
+            await asyncio.get_running_loop().run_in_executor(self.mt_pool, self.refiner.close)
+            self.refiner = None
         if self.speaker_bridge is not None and hasattr(self.speaker_bridge, "close"):
             await asyncio.get_running_loop().run_in_executor(self.asr_pool, self.speaker_bridge.close)
             self.speaker_bridge = None
@@ -2527,6 +2566,21 @@ class LocalSession:
         self._pending_spec: _EmittedChunk | None = None
         self._inflight_spec: tuple[_EmittedChunk, int, threading.Event] | None = None
         self._spec_result: _SpeculativeAsrResult | None = None
+        refiner_obj = getattr(backend, "refiner", None)
+        refiner_cfg = getattr(backend.profile, "refiner", None)
+        self._refiner_accum: RefinerWindowAccumulator | None = (
+            RefinerWindowAccumulator(
+                min_window_s=refiner_cfg.min_window_s if refiner_cfg is not None else 8.0,
+                max_window_s=refiner_cfg.max_window_s if refiner_cfg is not None else 16.0,
+            )
+            if refiner_obj is not None
+            else None
+        )
+        self._refiner_gen = 0
+        self._active_refiner_cancel: threading.Event | None = None
+        self._pending_refiner: RefinerWindow | None = None
+        self._refiner_work = None
+        self._refiner_final_flushed = False
         mt_cfg = getattr(backend.profile, "mt", None)
         if getattr(mt_cfg, "type", "") == "hy_mt2_mlx":
             self._pass_speaker = False
@@ -2599,6 +2653,133 @@ class LocalSession:
         ev = threading.Event()
         self._active_spec_cancel = ev
         return self._spec_gen, ev
+
+    def _cancel_active_refiner(self) -> None:
+        self._refiner_gen += 1
+        if self._active_refiner_cancel is not None:
+            self._active_refiner_cancel.set()
+            self._active_refiner_cancel = None
+
+    def _begin_refiner_token(self) -> tuple[int, threading.Event]:
+        self._cancel_active_refiner()
+        ev = threading.Event()
+        self._active_refiner_cancel = ev
+        return self._refiner_gen, ev
+
+    def _enqueue_refiner_segment(self, item: _PendingAudio, text_ja: str) -> None:
+        if self._refiner_accum is None or self.cancelled.is_set():
+            return
+        self._cancel_active_refiner()
+        owned = _slice_owned_pcm(
+            item.samples,
+            start_sample=item.start_sample,
+            dedup_before_sample=item.dedup_before_sample,
+        )
+        if owned.size == 0:
+            return
+        owned_start = max(item.start_sample, item.dedup_before_sample)
+        self._refiner_accum.append(item.segment_id, owned_start, item.end_sample, text_ja, owned)
+        win = self._refiner_accum.pop_ready()
+        if win is not None:
+            prev = self._pending_refiner
+            if prev is not None and self.record:
+                self.record(
+                    "refiner_cancelled",
+                    window_id=prev.window_id,
+                    segment_ids=list(prev.segment_ids),
+                    start_sample=prev.start_sample,
+                    end_sample=prev.end_sample,
+                    status="superseded",
+                )
+            self._pending_refiner = win
+
+    async def _run_refiner_window(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        win: RefinerWindow,
+        gpu_lock,
+    ) -> None:
+        refiner = getattr(self.backend, "refiner", None)
+        if refiner is None or self.cancelled.is_set():
+            return
+        ref_gen, ref_cancel = self._begin_refiner_token()
+        dur_s = round(win.samples.size / RATE, 3)
+        if self.record:
+            self.record(
+                "refiner_start",
+                window_id=win.window_id,
+                segment_ids=list(win.segment_ids),
+                start_sample=win.start_sample,
+                end_sample=win.end_sample,
+                dur_s=dur_s,
+            )
+
+        def _exec_refiner(w=win, ev=ref_cancel):
+            with (gpu_lock if gpu_lock is not None else nullcontext()):
+                return refiner.refine(w.samples, cancel_event=ev)
+
+        res = None
+        err_msg: str | None = None
+        try:
+            self._refiner_work = loop.run_in_executor(self.backend.mt_pool, _exec_refiner)
+            res = await asyncio.shield(self._refiner_work)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+        finally:
+            if self._active_refiner_cancel is ref_cancel:
+                self._active_refiner_cancel = None
+        if self.cancelled.is_set() or ref_cancel.is_set() or ref_gen != self._refiner_gen:
+            if self.record:
+                self.record(
+                    "refiner_cancelled",
+                    window_id=win.window_id,
+                    segment_ids=list(win.segment_ids),
+                    start_sample=win.start_sample,
+                    end_sample=win.end_sample,
+                    status=getattr(res, "status", "cancelled") if err_msg is None else "error",
+                )
+            return
+        if err_msg is not None or res is None:
+            if self.record:
+                self.record(
+                    "refiner_end",
+                    window_id=win.window_id,
+                    segment_ids=list(win.segment_ids),
+                    start_sample=win.start_sample,
+                    end_sample=win.end_sample,
+                    dur_s=dur_s,
+                    nemo_ja=win.nemo_ja,
+                    cohere_ja="",
+                    changed=False,
+                    status="error",
+                    enc_ms=0.0,
+                    dec_ms=0.0,
+                    total_ms=0.0,
+                    num_tokens=0,
+                    error=err_msg or "refiner_missing_result",
+                )
+            return
+        if self.record:
+            fields = {
+                "window_id": win.window_id,
+                "segment_ids": list(win.segment_ids),
+                "start_sample": win.start_sample,
+                "end_sample": win.end_sample,
+                "dur_s": dur_s,
+                "nemo_ja": win.nemo_ja,
+                "cohere_ja": res.text,
+                "changed": bool(res.status in ("ok", "empty") and res.text != win.nemo_ja),
+                "status": res.status,
+                "enc_ms": round(res.enc_ms, 2),
+                "dec_ms": round(res.dec_ms, 2),
+                "total_ms": round(res.total_ms, 2),
+                "num_tokens": res.num_tokens,
+            }
+            if res.error:
+                fields["error"] = res.error
+            self.record("refiner_end", **fields)
 
     @staticmethod
     def _spec_matches(
@@ -3235,7 +3416,9 @@ class LocalSession:
                             break
                         seg = RecognizedSegment(item.segment_id, item.start_sample, item.end_sample, text, speaker)
                         self._preview_emitted = False
+                        self._cancel_active_refiner()
                         self._mt_queue.append(seg)
+                        self._enqueue_refiner_segment(item, text)
                         self._ane_mt_idle.clear()
                         if self.record:
                             self.record("mt_enqueued", **vars(seg))
@@ -3325,6 +3508,7 @@ class LocalSession:
                     ):
                         self._record_draft_candidate(snap, draft_ja)
                         if _should_emit_draft_ja(self._last_draft_ja, draft_ja):
+                            self._cancel_active_refiner()
                             self._pending_draft_ja = (snap, draft_ja, draft_gen, draft_cancel)
                             self._ane_mt_ready.set()
                     continue
@@ -3413,6 +3597,29 @@ class LocalSession:
                             CaptionDelta(snap.start_sample, snap.end_sample, draft_zh, kind="preview")
                         )
                     continue
+                if (
+                    self._pending_refiner is None
+                    and self._mt_input_done
+                    and not self._refiner_final_flushed
+                    and self._refiner_accum is not None
+                    and not self._asr_queue
+                    and not self._mt_queue
+                ):
+                    self._refiner_final_flushed = True
+                    tail_win = self._refiner_accum.pop_ready(force=True)
+                    if tail_win is not None:
+                        self._pending_refiner = tail_win
+                if (
+                    self._pending_refiner is not None
+                    and not self._mt_queue
+                    and not self._asr_queue
+                    and self._pending_draft_ja is None
+                    and not self.cancelled.is_set()
+                ):
+                    win = self._pending_refiner
+                    self._pending_refiner = None
+                    await self._run_refiner_window(loop, win, gpu_lock)
+                    continue
                 if self._mt_input_done:
                     if not self.cancelled.is_set() and self._preview_emitted:
                         self._preview_emitted = False
@@ -3494,7 +3701,9 @@ class LocalSession:
                             break
                         seg = RecognizedSegment(item.segment_id, item.start_sample, item.end_sample, text, speaker)
                         self._preview_emitted = False
+                        self._cancel_active_refiner()
                         self._mt_queue.append(seg)
+                        self._enqueue_refiner_segment(item, text)
                         if self.record:
                             self.record("mt_enqueued", **vars(seg))
                     elif self._preview_emitted:
@@ -3577,6 +3786,28 @@ class LocalSession:
                         await self.emit(
                             CaptionDelta(snap.start_sample, snap.end_sample, draft_zh, kind="preview")
                         )
+                    continue
+                if (
+                    self._pending_refiner is None
+                    and self._input_done
+                    and not self._refiner_final_flushed
+                    and self._refiner_accum is not None
+                    and not self._asr_queue
+                    and not self._mt_queue
+                ):
+                    self._refiner_final_flushed = True
+                    tail_win = self._refiner_accum.pop_ready(force=True)
+                    if tail_win is not None:
+                        self._pending_refiner = tail_win
+                if (
+                    self._pending_refiner is not None
+                    and not self._mt_queue
+                    and not self._asr_queue
+                    and not self.cancelled.is_set()
+                ):
+                    win = self._pending_refiner
+                    self._pending_refiner = None
+                    await self._run_refiner_window(loop, win, None)
                     continue
                 if self._input_done:
                     if not self.cancelled.is_set() and self._preview_emitted:
@@ -3700,6 +3931,7 @@ class LocalSession:
                 ):
                     self._cancel_speculative()
                 if snap is not None and not self._asr_queue and not self._mt_queue:
+                    self._cancel_active_refiner()
                     self._pending_draft = snap
                     (self._ane_asr_ready if self._use_ane_parallel else self._work_ready).set()
 
@@ -3758,6 +3990,7 @@ class LocalSession:
                     raise BackendError("overloaded")
                 self._asr_queue.append(item)
                 self._queued_audio_s += dur
+                self._cancel_active_refiner()
                 (self._ane_asr_ready if self._use_ane_parallel else self._work_ready).set()
             else:
                 try:
@@ -3795,7 +4028,9 @@ class LocalSession:
         self.cancelled.set()
         self._cancel_active_draft()
         self._cancel_speculative()
+        self._cancel_active_refiner()
         self._pending_draft = None
+        self._pending_refiner = None
         self._active_draft_best = None
         if self._use_gpu_serial:
             self._work_ready.set()
@@ -3808,7 +4043,7 @@ class LocalSession:
             if task is not None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-        for work in (self.asr_work, self.mt_work):
+        for work in (self.asr_work, self.mt_work, self._refiner_work):
             if work is not None:
                 with suppress(Exception):
                     await asyncio.shield(work)

@@ -71,12 +71,31 @@ class MtConfig(StrictModel):
         return self
 
 
+class RefinerConfig(StrictModel):
+    type: Literal["cohere_2_0_mlx"] = "cohere_2_0_mlx"
+    enabled: bool = False
+    model_revision: Revision
+    quant_mode: Literal["q4", "q8-q6"] = "q4"
+    compute_dtype: Literal["float16", "bfloat16"] = "float16"
+    min_window_s: float = Field(default=8.0, ge=4.0, le=20.0)
+    max_window_s: float = Field(default=16.0, ge=8.0, le=25.0)
+    language: Literal["ja"] = "ja"
+    transcript_mode: Literal["verbatim", "clean"] = "verbatim"
+
+    @model_validator(mode="after")
+    def check_windows(self):
+        if self.min_window_s > self.max_window_s:
+            raise ValueError("refiner min_window_s must be <= max_window_s")
+        return self
+
+
 class LocalProfile(StrictModel):
     type: Literal["local_pipeline"]
     label: str = Field(min_length=1, max_length=80)
     enabled: bool = True
     asr: AsrConfig
     mt: MtConfig
+    refiner: RefinerConfig | None = None
 
 
 class WhisperProfile(StrictModel):
