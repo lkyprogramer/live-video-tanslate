@@ -32,6 +32,7 @@ class AsrConfig(StrictModel):
     overlap_ms: int = Field(default=350, ge=0, le=1000)
     vad_preroll_ms: int = Field(default=200, ge=0, le=500)
     vad_postroll_ms: int = Field(default=100, ge=0, le=500)
+    verify_empty_overlap: bool = False
     pad_ms: int = Field(default=350, ge=0, le=1000)
     decoding: Literal["beam", "greedy", "hybrid"] = "beam"
     device: Literal["cpu", "gpu", "ane"] = "cpu"
@@ -51,6 +52,23 @@ class MtConfig(StrictModel):
     type: Literal["hy_mt2_mlx", "qwen3_mt_mlx", "hy_mt3_mlx"]
     model_revision: Revision
     context_turns: int = Field(default=2, ge=0, le=8)
+    pass_speaker: bool = False
+    glossary: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_glossary(self):
+        if self.type == "hy_mt2_mlx" and (self.pass_speaker or self.glossary):
+            raise ValueError("hy_mt2_mlx does not support pass_speaker or glossary")
+        if len(self.glossary) > 200:
+            raise ValueError("glossary supports at most 200 entries")
+        for src, dst in self.glossary.items():
+            if not src.strip() or not dst.strip() or len(src) > 64 or len(dst) > 64:
+                raise ValueError("glossary keys and values must be non-empty strings <= 64 chars")
+            if any(ch in src or ch in dst for ch in ("\r", "\n")):
+                raise ValueError("glossary entries must not contain newlines")
+            if any(ch in src or ch in dst for ch in ("）", ")")):
+                raise ValueError("glossary entries must not contain closing parentheses")
+        return self
 
 
 class LocalProfile(StrictModel):

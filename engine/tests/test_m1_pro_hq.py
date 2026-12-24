@@ -3389,6 +3389,34 @@ def test_nemo_ane_and_speech_cpp_watermark_dual_dedup_parity():
     assert rec.decode(pcm, start_sample=32800, dedup_before_sample=40000, prev_last_tok_sample=35520) == ""
     assert rec.last_decode_meta["last_token_end_sample"] == 0
 
+    # Strict owned PCM window includes the lower bound and excludes the upper
+    # bound, even when the native decoders emit tokens over artificial padding.
+    scenario["ane_tokens"] = [(301, 4), (302, 5), (303, 6), (304, 7)]
+    scenario["cpp_tokens"] = [
+        (0.32, 0.32, "前"), (0.40, 0.40, "新"),
+        (0.48, 0.48, "文"), (0.56, 0.56, "後"),
+    ]
+    scenario["detok_map"][(302, 303)] = "新文"
+    scenario["full_text"] = "前新文後"
+    bounds = dict(start_sample=16000, dedup_before_sample=16000, end_before_sample=18560)
+    rec._pad_samples, rec._pad_s = 6400, 0.4
+    assert lp._filter_tokens_by_sample_with_watermark(
+        scenario["cpp_tokens"], pad_s=0.4, **bounds,
+    ) == ("新文", 17280)
+    assert bridge.transcribe(pcm, pad_samples=6400, use_beam=2, **bounds) == "新文"
+    assert rec.decode(pcm, **bounds) == "新文"
+    assert bridge.last_token_end_sample == rec.last_decode_meta["last_token_end_sample"] == 17280
+
+    # Untimed text is not evidence inside an explicit sample window.
+    scenario["ane_tokens"] = []
+    scenario["untimed"] = 1
+    assert lp._filter_tokens_by_sample_with_watermark([], pad_s=0.4, **bounds) == ("", 0)
+    assert bridge.transcribe(pcm, pad_samples=6400, use_beam=2, **bounds) == ""
+    assert rec.decode(pcm, **bounds) == ""
+    assert bridge.last_token_end_sample == rec.last_decode_meta["last_token_end_sample"] == 0
+
+    rec._pad_samples, rec._pad_s = 8000, 0.5
+
     # 5. Untimed fallback applies _dedup_boundary_ja and clears watermark
     scenario["untimed"] = 1
     scenario["full_text"] = "なかったよね。"

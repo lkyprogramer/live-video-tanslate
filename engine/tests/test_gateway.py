@@ -914,3 +914,224 @@ def test_w1_terminal_send_failure_after_delta_records_terminal_unreachable(tmp_p
     assert "ws_delta_sent" in stages
     assert "terminal_unreachable" in stages
     assert "ws_sent" not in stages
+
+
+@pytest.mark.parametrize("mode", [
+    "recovered", "ordinary", "invalid", "cancelled", "no_speech", "untimed_retry",
+    "padding_retry", "untimed_draft", "bgm", "different_owner", "disabled",
+    "unseen_recovered", "unseen_no_speech", "unseen_untimed", "unseen_tail",
+    "unseen_natural", "unseen_bgm",
+])
+def test_empty_overlap_verification_websocket(config, mode):
+    """Exercise the real LocalSession workers, streaming callback and gateway via PCM ingress."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Lock
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from subtitle_service import local_pipeline as lp
+
+    calls = []
+    translations = []
+    next_watermarks = []
+    unseen = mode.startswith("unseen_")
+    follows = mode in ("recovered", "ordinary") or unseen
+
+    class Recognizer:
+        last_decode_meta = {}
+
+        def _get_speech_gate(self):
+            return SimpleNamespace(has_speech=lambda pcm: mode not in ("no_speech", "unseen_no_speech"))
+
+        def decode(self, pcm, *, start_sample=0, dedup_before_sample=0,
+                   decoding_override=None, end_before_sample=None, **kwargs):
+            calls.append((decoding_override, start_sample, dedup_before_sample, end_before_sample))
+            self.last_decode_meta = {"backend": "ane", "last_token_end_sample": 0}
+            if decoding_override == "greedy":
+                self.last_decode_meta["last_token_end_sample"] = 2400 if mode != "untimed_draft" else 0
+                return "古い草稿の文章です。"
+            if start_sample == 4800:
+                next_watermarks.append((kwargs["prev_last_tok_sample"], kwargs["prev_ja"]))
+                self.last_decode_meta["last_token_end_sample"] = 8800
+                return "運転します。"
+            if end_before_sample is None:
+                if mode == "ordinary":
+                    self.last_decode_meta["last_token_end_sample"] = 4800
+                    return "新しい文章です。"
+                if mode in ("bgm", "unseen_bgm"):
+                    self.last_decode_meta["bgm_filtered"] = "bgm_low_speech_prob"
+                return ""
+            assert start_sample == dedup_before_sample == 1600
+            assert end_before_sample == 6400
+            # No prior-owner audio may enter the independent recognition.
+            np.testing.assert_allclose(pcm[:1600], 5000 / 32768, atol=1e-5)
+            np.testing.assert_allclose(pcm[1600:], 7000 / 32768, atol=1e-5)
+            assert len(pcm) == 4800
+            self.last_decode_meta["last_token_end_sample"] = {
+                "untimed_retry": 0, "unseen_untimed": 0, "padding_retry": 6400,
+            }.get(mode, 4800)
+            return "新しい文章です。"
+
+    class Translator:
+        last_translate_meta = {}
+
+        def translate_draft(self, session, text, **kwargs):
+            assert text == "古い草稿の文章です。"
+            return "旧草稿"
+
+        def translate(self, session, text, *, on_delta, **kwargs):
+            translations.append(text)
+            on_delta("接着" if text == "運転します。" else "新句")
+            self.last_translate_meta = {
+                "stop_reason": "cancelled" if mode == "cancelled" else "eos",
+                "valid": mode not in ("invalid", "cancelled"),
+            }
+            return "接着开车。" if text == "運転します。" else "新句终稿。"
+
+    class Backend(Fake):
+        uses_ane_asr = ane_runtime_active = uses_speech_cpp_asr = True
+        uses_mlx_asr = uses_gpu_scheduler = False
+        _gpu_fallback_lock = Lock()
+        profile = SimpleNamespace(asr=SimpleNamespace(
+            draft_interval_s=0.4, verify_empty_overlap=mode != "disabled",
+        ))
+        recognizer = Recognizer()
+        translator = Translator()
+
+        async def open(self, emit, *, record=None):
+            session = lp.LocalSession(self, object(), lp._NoopSession(), emit, record)
+            # Inject only segmentation boundaries, keeping the PCM from the websocket.
+            pieces = []
+
+            def push_and_preview(frame, *, draft_interval_s):
+                if frame is None:
+                    return [], None
+                pieces.append(np.frombuffer(frame, dtype="<i2").astype(np.float32) / 32768)
+                pcm = np.concatenate(pieces)
+                if len(pieces) == 1:
+                    return [], None if unseen else lp._DraftSnapshot(0, 3200, pcm, 1600)
+                if len(pieces) == 2:
+                    owner = 2000 if mode == "different_owner" else 1600
+                    reason = "energy_valley" if follows or mode == "different_owner" else "vad_tail"
+                    if mode in ("unseen_tail", "unseen_natural"):
+                        reason = "vad_tail" if mode == "unseen_tail" else "vad_natural"
+                    return [lp._EmittedChunk(0, pcm, owner, reason)], None
+                assert follows and len(pieces) == 3
+                return [lp._EmittedChunk(4800, pcm[4800:], 6400, "vad_tail")], None
+
+            session.segmenter.push_and_preview = push_and_preview
+            return session
+
+    backend = Backend()
+
+    async def exchange(port):
+        uri = f"ws://127.0.0.1:{port}/v1/captions"
+        async with asyncio.timeout(3), connect(uri, origin=ORIGIN, proxy=None) as ws:
+            await ws.send(json.dumps(FIXTURE["start"]))
+            ready = json.loads(await ws.recv())
+            assert ready["type"] == "ready"
+            await ws.send(np.repeat([3000, 5000], 1600).astype("<i2").tobytes())
+            preview = None
+            if not unseen:
+                preview = json.loads(await ws.recv())
+                jsonschema.validate(preview, SCHEMA)
+                assert preview["type"] == "caption_delta"
+                assert preview["session_id"] == ready["session_id"]
+                assert preview["seq"] == 1
+                assert preview["delta_kind"] == "preview"
+                assert preview["text_zh"] == "旧草稿"
+
+            await ws.send(np.full(3200, 7000, dtype="<i2").tobytes())
+            if follows:
+                await ws.send(np.full(3200, 9000, dtype="<i2").tobytes())
+            await ws.send(json.dumps(FIXTURE["finish"]))
+            messages = []
+            while True:
+                message = json.loads(await ws.recv())
+                jsonschema.validate(message, SCHEMA)
+                messages.append(message)
+                if message["type"] == "finished":
+                    assert message["accepted_samples"] == (9600 if follows else 6400)
+                    with pytest.raises(ConnectionClosed) as exc:
+                        await ws.recv()
+                    assert exc.value.rcvd.code == 1000
+                    return ready["session_id"], preview, messages
+
+    with (ThreadPoolExecutor(max_workers=1) as backend.asr_pool,
+          ThreadPoolExecutor(max_workers=1) as backend.mt_pool,
+          ThreadPoolExecutor(max_workers=1) as backend.vad_pool,
+          socket.socket() as listener):
+        listener.bind(("127.0.0.1", 0))
+        config.server.port = port = listener.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(
+            app.create_app(config, TOKEN, {"reazon-hy": backend}),
+            log_level="error", ws="websockets-sansio",
+        ))
+        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 3
+            while not server.started:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            sid, preview, messages = asyncio.run(exchange(port))
+        finally:
+            server.should_exit = True
+            thread.join(4)
+            assert not thread.is_alive()
+
+    cues = [m for m in messages if m["type"] in ("caption_delta", "caption", "caption_discard")]
+    assert all(m["session_id"] == sid for m in cues)
+    if unseen:
+        assert preview is None
+        recovered = mode == "unseen_recovered"
+        expected = [
+            ("caption_delta", "新句", 1),
+            ("caption", "新句终稿。", 1),
+        ] if recovered else []
+        next_seq = 2 if recovered else 1
+        expected.extend([
+            ("caption_delta", "接着", next_seq),
+            ("caption", "接着开车。", next_seq),
+        ])
+        assert [(m["type"], m["text_zh"], m["seq"]) for m in cues] == expected
+        assert all(m.get("delta_kind") == "final_token_stream"
+                   for m in cues if m["type"] == "caption_delta")
+        assert next_watermarks == [(0, "新しい文章です。" if recovered else "")]
+        assert translations == (["新しい文章です。", "運転します。"] if recovered else ["運転します。"])
+        expected_calls = [(None, 0, 1600, None)]
+        if mode in ("unseen_recovered", "unseen_untimed"):
+            expected_calls.append((None, 1600, 1600, 6400))
+        expected_calls.append((None, 4800, 6400, None))
+        assert calls == expected_calls
+        return
+    if follows:
+        assert next_watermarks == [(0 if mode == "recovered" else 4800, "新しい文章です。")]
+        assert [(m["type"], m["text_zh"], m["seq"]) for m in cues[2:]] == [
+            ("caption_delta", "接着", preview["seq"] + 1),
+            ("caption", "接着开车。", preview["seq"] + 1),
+        ]
+        assert translations.pop() == "運転します。"
+        assert calls.pop() == (None, 4800, 6400, None)
+        cues = cues[:2]
+    reaches_mt = mode in ("recovered", "ordinary", "invalid", "cancelled")
+    if reaches_mt:
+        assert cues[0]["type"] == "caption_delta"
+        assert cues[0]["delta_kind"] == "final_token_stream"
+        assert cues[0]["text_zh"] == "新句"
+        assert translations == ["新しい文章です。"]
+    else:
+        assert translations == []
+    assert [m["type"] for m in cues] == (
+        ["caption_delta", "caption" if follows else "caption_discard"]
+        if reaches_mt else ["caption_discard"]
+    )
+    assert all(m["seq"] == preview["seq"] and m["session_id"] == sid for m in cues)
+    if follows:
+        assert cues[-1]["text_zh"] == "新句终稿。"
+    expected_retry = mode in ("recovered", "invalid", "cancelled", "untimed_retry", "padding_retry")
+    assert calls == [
+        ("greedy", 0, 1600, None),
+        (None, 0, 2000 if mode == "different_owner" else 1600, None),
+    ] + ([(None, 1600, 1600, 6400)] if expected_retry else [])
