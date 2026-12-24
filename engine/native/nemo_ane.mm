@@ -587,6 +587,22 @@ struct RnntDecoder {
   Q8Mat joint_out_w;                       // [3001, 640]
   std::vector<float> joint_out_b;          // [3001]
 
+  struct PredCacheEntry {
+    std::vector<float> pred_proj;  // [hidden]
+    std::vector<float> h;          // [layers * hidden]
+    std::vector<float> c;          // [layers * hidden]
+  };
+
+  struct PredScratch {
+    std::vector<float> x;
+    std::vector<float> gates;
+    std::vector<float> joint_h;
+  };
+
+  // The prediction network takes token history only. Its empty-history state
+  // is identical for every utterance decoded with this model.
+  std::shared_ptr<const PredCacheEntry> initial_prediction;
+
   static inline float dot32_w8a32(const int8_t* __restrict__ wp, const float* __restrict__ xp) {
 #if defined(__ARM_NEON)
     int8x16_t q0 = vld1q_s8(wp);
@@ -809,19 +825,11 @@ struct RnntDecoder {
         (int)joint_pred_b.size() != hidden || (int)joint_out_b.size() != outputs) {
       throw std::runtime_error("Unexpected joint weight shape in GGUF");
     }
+    PredScratch scratch{std::vector<float>(hidden), std::vector<float>((size_t)4 * hidden), {}};
+    auto initial = std::make_shared<PredCacheEntry>();
+    pred_step(blank, nullptr, *initial, scratch);
+    initial_prediction = std::move(initial);
   }
-
-  struct PredCacheEntry {
-    std::vector<float> pred_proj;  // [hidden]
-    std::vector<float> h;          // [layers * hidden]
-    std::vector<float> c;          // [layers * hidden]
-  };
-
-  struct PredScratch {
-    std::vector<float> x;
-    std::vector<float> gates;
-    std::vector<float> joint_h;
-  };
 
   void pred_step(
       int32_t label,
@@ -942,14 +950,14 @@ struct RnntDecoder {
         std::vector<float>((size_t)4 * hidden),
         std::vector<float>(hidden),
     };
-    PredCacheEntry cur;
-    pred_step(blank, nullptr, cur, scratch);
+    const PredCacheEntry* cur = initial_prediction.get();
+    PredCacheEntry emitted;
     std::vector<float> logits(outputs);
     for (int t = 0; t < T; ++t) {
       if (cancel_cb && cancel_cb(user_data)) return 1;
       const float* f = enc_proj + (size_t)t * hidden;
       for (int syms = 0; syms < 10; ++syms) {
-        joint_logits(f, cur.pred_proj.data(), logits.data(), scratch.joint_h);
+        joint_logits(f, cur->pred_proj.data(), logits.data(), scratch.joint_h);
         int best = 0;
         float best_v = logits[0];
         for (int c = 1; c < outputs; ++c) {
@@ -961,8 +969,9 @@ struct RnntDecoder {
         if (best == blank) break;
         out_tokens.push_back(NemoAneToken{best, t});
         PredCacheEntry next;
-        pred_step(best, &cur, next, scratch);
-        cur = std::move(next);
+        pred_step(best, cur, next, scratch);
+        emitted = std::move(next);
+        cur = &emitted;
       }
     }
     return 0;
@@ -988,6 +997,16 @@ struct RnntDecoder {
     return d > 0.0 ? x + std::log1p(std::exp(-d)) : y + std::log1p(std::exp(d));
   }
 
+  static double logsumexp(const float* logits, int count, double* scratch) {
+    float top;
+    vDSP_maxv(logits, 1, &top, count);
+    for (int c = 0; c < count; ++c) scratch[c] = (double)logits[c] - (double)top;
+    vvexp(scratch, scratch, &count);
+    double sum;
+    vDSP_sveD(scratch, 1, &sum, count);
+    return (double)top + std::log(sum);
+  }
+
   int decode_beam_ex(
       const float* enc_proj,
       int T,
@@ -995,7 +1014,8 @@ struct RnntDecoder {
       void* user_data,
       std::vector<NemoAneToken>& out_tokens,
       bool merge_first,
-      std::vector<NBestItem>* out_nbest) const {
+      std::vector<NBestItem>* out_nbest,
+      double* out_best_score = nullptr) const {
     out_tokens.clear();
     if (out_nbest) out_nbest->clear();
     PredScratch scratch{
@@ -1006,6 +1026,7 @@ struct RnntDecoder {
     const int max_labels = (int)((double)max_ratio * (double)T);
     std::map<std::vector<int32_t>, std::shared_ptr<const PredCacheEntry>> cache;
     std::vector<std::shared_ptr<Hyp>> beam_hyps{std::make_shared<Hyp>(Hyp{{blank}, {}, 0.0, nullptr})};
+    cache.emplace(beam_hyps.front()->labels, initial_prediction);
     std::shared_ptr<Hyp> finished;
     std::vector<std::shared_ptr<Hyp>> finished_pool;
     auto key_fn = [&](const Hyp& h) { return score_norm ? h.score / (double)h.labels.size() : h.score; };
@@ -1070,10 +1091,7 @@ struct RnntDecoder {
         const Hyp& h = *active[j];
         const std::shared_ptr<const PredCacheEntry>& pred = active_preds[j];
         const float* logits = logits_batch.data() + j * (size_t)outputs;
-        double top = logits[0], sum = 0.0;
-        for (int c = 1; c < outputs; ++c) top = std::max(top, (double)logits[c]);
-        for (int c = 0; c < outputs; ++c) sum += std::exp((double)logits[c] - top);
-        double lse = top + std::log(sum);
+        const double lse = logsumexp(logits, outputs, logp.data());
         for (int c = 0; c < outputs; ++c) logp[c] = (double)logits[c] - lse;
 
         auto b_hyp = std::make_shared<Hyp>(Hyp{h.labels, h.frames, h.score + logp[blank], h.from});
@@ -1154,6 +1172,15 @@ struct RnntDecoder {
     }
 
     const Hyp& best = finished ? *finished : *beam_hyps.front();
+    if (out_best_score) {
+      // N-best retains the highest score for a repeated token sequence, even
+      // when the last frontier contains another alignment of the winning text.
+      double score = key_fn(best);
+      for (const auto& h : beam_hyps) {
+        if (h->labels == best.labels) score = std::max(score, key_fn(*h));
+      }
+      *out_best_score = score;
+    }
     for (size_t i = 1; i < best.labels.size(); ++i) {
       out_tokens.push_back(NemoAneToken{best.labels[i], best.frames[i - 1]});
     }
@@ -1717,13 +1744,9 @@ int nemo_ane_transcribe_diag(
       if (audio_sec >= 1.5 && (double)g_chars < 3.0 * audio_sec) {
         beam_triggered = 1;
         std::vector<NemoAneToken> beam_toks;
-        std::vector<RnntDecoder::NBestItem> local_nbest;
-        std::vector<RnntDecoder::NBestItem>* used_nbest = nbest_ptr ? nbest_ptr : &local_nbest;
-        int b_rc = ctx->decoder.decode_beam_ex(enc_proj.data(), valid_enc, cancel_cb, user_data, beam_toks, want_merge_first, used_nbest);
+        double best_norm;
+        int b_rc = ctx->decoder.decode_beam_ex(enc_proj.data(), valid_enc, cancel_cb, user_data, beam_toks, want_merge_first, nbest_ptr, &best_norm);
         if (b_rc == 1) return 1;
-        const double best_norm = used_nbest->empty()
-            ? -std::numeric_limits<double>::infinity()
-            : (*used_nbest)[0].norm_score;
         std::string txt_b = detok_vec(beam_toks);
         if (count_speech_codepoints(txt_b) > g_chars && best_norm >= kHybridBeamMinNormScore) {
           toks = std::move(beam_toks);
@@ -1923,12 +1946,9 @@ int nemo_ane_transcribe(
       double audio_sec = (double)n_samples / 16000.0;
       if (audio_sec >= 1.5 && (double)g_chars < 3.0 * audio_sec) {
         std::vector<NemoAneToken> beam_toks;
-        std::vector<RnntDecoder::NBestItem> beam_nbest;
-        int b_rc = ctx->decoder.decode_beam_ex(enc_proj.data(), valid_enc, cancel_cb, user_data, beam_toks, false, &beam_nbest);
+        double best_norm;
+        int b_rc = ctx->decoder.decode_beam_ex(enc_proj.data(), valid_enc, cancel_cb, user_data, beam_toks, false, nullptr, &best_norm);
         if (b_rc == 1) return 1;
-        const double best_norm = beam_nbest.empty()
-            ? -std::numeric_limits<double>::infinity()
-            : beam_nbest[0].norm_score;
         std::string txt_b = detok_vec(beam_toks);
         if (count_speech_codepoints(txt_b) > g_chars && best_norm >= kHybridBeamMinNormScore) {
           toks = std::move(beam_toks);
