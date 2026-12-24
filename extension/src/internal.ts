@@ -6,7 +6,7 @@ export interface Player {
   version: number;
   state: 'playing' | 'paused' | 'seeking' | 'ended';
 }
-export type View = Owner & { epoch: number } & (
+export type View = Owner & { epoch: number; playerSerial: number } & (
   | { kind: 'status'; text: string }
   | { kind: 'ready'; sessionId: string }
   | { kind: 'caption_delta'; cue: CaptionDelta }

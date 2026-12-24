@@ -21,6 +21,7 @@ function install() {
   let activeDeltaSeq = 0;
   let activeDeltaKind: DeltaKind | undefined;
   let lastNotice: Player | undefined;
+  let minPlayerSerial = 0;
   let ticker: number | undefined;
   let hideCurr: number | undefined;
   let hidePrev: number | undefined;
@@ -63,7 +64,7 @@ function install() {
   let currCue: DiagnosticCue | undefined;
   let prevCue: DiagnosticCue | undefined;
   let displayedCues = new Map<string, DiagnosticCue>();
-  const cueRemoveReasons = new Map<string, 'dwell_expired' | 'replaced' | 'cleared'>();
+  const cueRemoveReasons = new Map<string, 'dwell_expired' | 'replaced' | 'cleared' | 'player_reset'>();
   const cueKey = (cue: { session_id: string; seq: number; epoch: number }) =>
     `${cue.session_id}:${cue.seq}:${cue.epoch}`;
   if (SUBTITLE_DIAGNOSTICS) {
@@ -121,7 +122,7 @@ function install() {
       width: rect.width + 'px', height: rect.height + 'px' });
   }
 
-  function clearBoth(reason: 'dwell_expired' | 'replaced' | 'cleared' = 'cleared') {
+  function clearBoth(reason: 'dwell_expired' | 'replaced' | 'cleared' | 'player_reset' = 'cleared') {
     clearTimeout(hideCurr);
     clearTimeout(hidePrev);
     activeDeltaSeq = 0;
@@ -259,6 +260,11 @@ function install() {
     if (!owner) return;
     const player = currentState();
     if (!force && lastNotice?.version === player.version && lastNotice?.state === player.state) return;
+    if (lastNotice?.version !== player.version ||
+        (lastNotice.state !== player.state && player.state !== 'ended')) {
+      minPlayerSerial = player.serial;
+      clearBoth('player_reset');
+    }
     lastNotice = player;
     void chrome.runtime.sendMessage({ to: 'worker', type: 'player', ...owner, player }).catch(() => undefined);
   }
@@ -307,12 +313,14 @@ function install() {
     clearInterval(ticker);
     video = undefined;
     lastNotice = undefined;
+    minPlayerSerial = 0;
     host.remove();
     clearBoth();
   }
 
   function update(view: View) {
     if (!owner || view.activation !== owner.activation || view.tabId !== owner.tabId || view.epoch < epoch) return;
+    if (view.kind !== 'stopped' && view.playerSerial < minPlayerSerial) return;
     if (view.epoch > epoch) {
       epoch = view.epoch;
       sessionId = '';

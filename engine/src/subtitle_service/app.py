@@ -83,6 +83,7 @@ class Connection:
         self.delta_active = False
         self.last_end = 0
         self.active = False
+        self.cancelled = False
         self.write_lock = asyncio.Lock()
         self.failure = asyncio.get_running_loop().create_future()
         self._trace_lock = threading.Lock()
@@ -162,85 +163,97 @@ class Connection:
         async with self.write_lock:
             if not self.active:
                 return False if isinstance(item, Caption) else None
-            if isinstance(item, BackendError):
-                if not self.failure.done():
-                    self.failure.set_result(item)
+            # A caller may be cancelled while a WebSocket send is already in flight.
+            # Keep the lock until delivery and its cue bookkeeping agree.
+            delivery = asyncio.create_task(self._emit_locked(item))
+            try:
+                return await asyncio.shield(delivery)
+            except asyncio.CancelledError:
+                await delivery
+                raise
+
+    async def _emit_locked(self, item) -> bool | None:
+        if not self.active:
+            return False if isinstance(item, Caption) else None
+        if isinstance(item, BackendError):
+            if not self.failure.done():
+                self.failure.set_result(item)
+            return None
+        if isinstance(item, Warning):
+            await self.send("warning", code=item.code)
+            return None
+        if isinstance(item, CaptionDelta):
+            text = chinese(item.text_zh)
+            if text is None:
                 return None
-            if isinstance(item, Warning):
-                await self.send("warning", code=item.code)
+            if not (0 <= item.start_sample < item.end_sample <= self.accepted):
                 return None
-            if isinstance(item, CaptionDelta):
-                text = chinese(item.text_zh)
-                if text is None:
-                    return None
-                if not (0 <= item.start_sample < item.end_sample <= self.accepted):
-                    return None
-                self.delta_active = True
-                extra = {"delta_kind": item.kind} if item.kind is not None else {}
-                await self.send("caption_delta", seq=self.seq + 1, start_sample=item.start_sample,
-                                end_sample=item.end_sample, text_zh=text, **extra)
-                if self.trace_path:
-                    self.record("ws_delta_sent", seq=self.seq + 1, segment_id=item.segment_id,
-                                start_sample=item.start_sample, end_sample=item.end_sample,
-                                delta_kind=item.kind or "unknown", text_zh=text)
+            self.delta_active = True
+            extra = {"delta_kind": item.kind} if item.kind is not None else {}
+            await self.send("caption_delta", seq=self.seq + 1, start_sample=item.start_sample,
+                            end_sample=item.end_sample, text_zh=text, **extra)
+            if self.trace_path:
+                self.record("ws_delta_sent", seq=self.seq + 1, segment_id=item.segment_id,
+                            start_sample=item.start_sample, end_sample=item.end_sample,
+                            delta_kind=item.kind or "unknown", text_zh=text)
+            return None
+        if isinstance(item, CaptionDiscard):
+            if not self.delta_active:
                 return None
-            if isinstance(item, CaptionDiscard):
-                if not self.delta_active:
-                    return None
-                reason = item.reason or "invalid"
+            reason = item.reason or "invalid"
+            await self._send_terminal(
+                "caption_discard",
+                reason,
+                trace_stage="ws_discard_sent",
+                trace_fields={
+                    "reason": reason,
+                    "segment_id": item.segment_id,
+                    "start_sample": item.start_sample,
+                    "end_sample": item.end_sample,
+                },
+                reason=reason,
+            )
+            return None
+        text = chinese(item.text_zh)
+        span = {"segment_id": item.segment_id, "start_sample": item.start_sample,
+                "end_sample": item.end_sample} if self.trace_path else {}
+        if text is None:
+            if self.trace_path:
+                self.record("gateway_filtered", code="translation_invalid", text_zh=item.text_zh, **span)
+            await self.send("warning", code="translation_invalid")
+            if self.delta_active:
                 await self._send_terminal(
                     "caption_discard",
-                    reason,
+                    "translation_invalid",
                     trace_stage="ws_discard_sent",
-                    trace_fields={
-                        "reason": reason,
-                        "segment_id": item.segment_id,
-                        "start_sample": item.start_sample,
-                        "end_sample": item.end_sample,
-                    },
-                    reason=reason,
+                    trace_fields={"reason": "translation_invalid", **span},
+                    reason="translation_invalid",
                 )
-                return None
-            text = chinese(item.text_zh)
-            span = {"segment_id": item.segment_id, "start_sample": item.start_sample,
-                    "end_sample": item.end_sample} if self.trace_path else {}
-            if text is None:
-                if self.trace_path:
-                    self.record("gateway_filtered", code="translation_invalid", text_zh=item.text_zh, **span)
-                await self.send("warning", code="translation_invalid")
-                if self.delta_active:
-                    await self._send_terminal(
-                        "caption_discard",
-                        "translation_invalid",
-                        trace_stage="ws_discard_sent",
-                        trace_fields={"reason": "translation_invalid", **span},
-                        reason="translation_invalid",
-                    )
-                return False
-            if not (0 <= item.start_sample < item.end_sample <= self.accepted and item.end_sample >= self.last_end):
-                if self.trace_path:
-                    self.record("gateway_filtered", code="adapter_unaligned", text_zh=text, **span)
-                await self.send("warning", code="adapter_unaligned")
-                if self.delta_active:
-                    await self._send_terminal(
-                        "caption_discard",
-                        "adapter_unaligned",
-                        trace_stage="ws_discard_sent",
-                        trace_fields={"reason": "adapter_unaligned", **span},
-                        reason="adapter_unaligned",
-                    )
-                return False
-            await self._send_terminal(
-                "caption",
-                "caption_send_failed",
-                trace_stage="ws_sent",
-                trace_fields={"text_zh": text, **span},
-                commit_end_sample=item.end_sample,
-                start_sample=item.start_sample,
-                end_sample=item.end_sample,
-                text_zh=text,
-            )
-            return True
+            return False
+        if not (0 <= item.start_sample < item.end_sample <= self.accepted and item.end_sample >= self.last_end):
+            if self.trace_path:
+                self.record("gateway_filtered", code="adapter_unaligned", text_zh=text, **span)
+            await self.send("warning", code="adapter_unaligned")
+            if self.delta_active:
+                await self._send_terminal(
+                    "caption_discard",
+                    "adapter_unaligned",
+                    trace_stage="ws_discard_sent",
+                    trace_fields={"reason": "adapter_unaligned", **span},
+                    reason="adapter_unaligned",
+                )
+            return False
+        await self._send_terminal(
+            "caption",
+            "caption_send_failed",
+            trace_stage="ws_sent",
+            trace_fields={"text_zh": text, **span},
+            commit_end_sample=item.end_sample,
+            start_sample=item.start_sample,
+            end_sample=item.end_sample,
+            text_zh=text,
+        )
+        return True
 
     async def stream(self, session):
         queue = asyncio.Queue()
@@ -254,6 +267,8 @@ class Connection:
             while queue_bytes + len(frame) > QUEUE_MAX_BYTES:
                 space_available.clear()
                 await space_available.wait()
+            if self.cancelled:
+                return
             queue_bytes += len(frame)
             queue.put_nowait(frame)
             if queue_bytes >= QUEUE_MAX_BYTES:
@@ -261,6 +276,13 @@ class Connection:
             self.accepted += len(frame) // 2
             if self.trace_path:
                 self.record("pcm_accepted", end_sample=self.accepted)
+
+        def request_cancel(message):
+            if message.get("bytes") is None and control(message.get("text")) == {"type": "cancel"}:
+                self.cancelled = True
+                self.active = False
+                return True
+            return False
 
         async def read():
             short_tail = False
@@ -278,6 +300,8 @@ class Connection:
                         message = await self.ws.receive()
                     if message["type"] == "websocket.disconnect":
                         raise WebSocketDisconnect(message["code"])
+                    if request_cancel(message):
+                        return
                     if finishing.is_set():
                         raise BackendError("invalid_message")
                     frame = message.get("bytes")
@@ -316,6 +340,8 @@ class Connection:
                                 following = None
                                 if next_msg["type"] == "websocket.disconnect":
                                     raise WebSocketDisconnect(next_msg["code"])
+                                if request_cancel(next_msg):
+                                    return
                                 buffered_msg = next_msg
                                 if pending not in done:
                                     continue
@@ -334,9 +360,9 @@ class Connection:
         async def process():
             nonlocal queue_bytes
             consumed = 0
-            while not (finishing.is_set() and queue.empty()):
+            while not self.cancelled and not (finishing.is_set() and queue.empty()):
                 frame = await queue.get()
-                if frame is None:
+                if frame is None or self.cancelled:
                     break
                 queue_bytes = max(0, queue_bytes - len(frame))
                 if queue_bytes < QUEUE_MAX_BYTES:
@@ -345,7 +371,8 @@ class Connection:
                 if self.trace_path:
                     consumed += len(frame) // 2
                     self.record("pcm_consumed", end_sample=consumed)
-            await session.finish()
+            if not self.cancelled:
+                await session.finish()
 
         async def deadline():
             await finishing.wait()
@@ -359,7 +386,7 @@ class Connection:
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in tasks:
-                if task in done:
+                if task in done and not self.cancelled:
                     task.result()
         finally:
             self.active = False
@@ -465,7 +492,12 @@ def create_app(config: Settings, token: str, backends: dict[str, SubtitleBackend
                 connection.record("ready", profile_id=key)
             connection.active = True
             await connection.stream(session)
-            if connection.failure.done() and not connection.failure.cancelled():
+            if connection.cancelled:
+                await connection.discard_active_on_error("cancelled")
+                await session.aclose()
+                session = None
+                leased = owns_lease = False
+            elif connection.failure.done() and not connection.failure.cancelled():
                 raise connection.failure.result()
             await connection.send("finished", accepted_samples=connection.accepted)
             await ws.close()

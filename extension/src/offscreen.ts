@@ -4,28 +4,34 @@ import { displayError, loadCatalog, MAX_BUFFERED_BYTES, serverEvent, start, WS, 
 declare const SUBTITLE_DIAGNOSTICS: boolean;
 
 type TabAudio = MediaTrackConstraints & { mandatory: { chromeMediaSource: string; chromeMediaSourceId: string } };
-type Payload<T> = T extends unknown ? Omit<T, keyof Owner | 'epoch'> : never;
+type Payload<T> = T extends unknown ? Omit<T, keyof Owner | 'epoch' | 'playerSerial'> : never;
 
 // The service lease is shared across activations, including a handoff to another tab.
 let retiredAt = -Infinity;
+let retiring: Promise<void> = Promise.resolve();
+const RETIRE_TIMEOUT_MS = 3000;
 
-class Activation {
+type Connection = {
+  ws: WebSocket; epoch: number; sessionId?: string; finishing: boolean; timer: number;
+  diagnosed?: boolean; retire?: () => void;
+};
+
+export class Activation {
   private stream?: MediaStream;
   private context?: AudioContext;
   private worklet?: AudioWorkletNode;
   private epoch = 0;
   private closed = false;
+  private playerSerial = 0;
   private profile?: Promise<string>;
   private current?: Player;
-  private socket?: {
-    ws: WebSocket; epoch: number; sessionId?: string; finishing: boolean; timer: number; diagnosed?: boolean;
-  };
+  private socket?: Connection;
 
   constructor(readonly owner: Owner, private readonly settings: Settings) {}
 
   private view(payload: Payload<View>) {
     void chrome.runtime.sendMessage({ to: 'worker', type: 'view',
-      view: { ...this.owner, epoch: this.epoch, ...payload } }).catch(() => undefined);
+      view: { ...this.owner, epoch: this.epoch, playerSerial: this.playerSerial, ...payload } }).catch(() => undefined);
   }
 
   async open(streamId: string) {
@@ -77,8 +83,30 @@ class Activation {
     this.socket = undefined;
     if (previous) {
       clearTimeout(previous.timer);
-      previous.ws.close();
-      retiredAt = performance.now();
+      if (previous.sessionId && previous.ws.readyState === WebSocket.OPEN) {
+        // Keep the old receiver alive for the terminal event, but never feed or render it.
+        retiring = new Promise<void>(resolve => {
+          previous.retire = () => {
+            clearTimeout(previous.timer);
+            previous.retire = undefined;
+            previous.ws.close();
+            retiredAt = performance.now();
+            resolve();
+          };
+          previous.timer = window.setTimeout(() => previous.retire?.(), RETIRE_TIMEOUT_MS);
+          try {
+            previous.ws.send('{"type":"cancel"}');
+            if (SUBTITLE_DIAGNOSTICS) {
+              console.debug('subtitle-diagnostic', JSON.stringify({ stage: 'cancel_sent',
+                t: performance.timeOrigin + performance.now(), epoch: previous.epoch,
+                session_id: previous.sessionId }));
+            }
+          } catch { previous.retire(); }
+        });
+      } else {
+        previous.ws.close();
+        retiredAt = performance.now();
+      }
     }
     this.worklet?.port.postMessage({ type: 'discard' });
     this.view({ kind: 'clear' });
@@ -102,13 +130,20 @@ class Activation {
       return;
     }
     if (!changedVideo && player.state === previous?.state) return;
+    this.playerSerial = player.serial;
     this.reset();
     if (player.state === 'playing') {
-      void this.connect(this.epoch, performance.now() - retiredAt < 2000 ? 3 : 0);
+      const epoch = this.epoch;
+      void retiring.then(() => {
+        if (!this.closed && epoch === this.epoch && this.current?.state === 'playing') {
+          void this.connect(epoch, performance.now() - retiredAt < 2000 ? 3 : 0);
+        }
+      });
     }
   }
 
   private async connect(epoch: number, busyRetries: number) {
+    if (this.closed || epoch !== this.epoch || this.current?.state !== 'playing') return;
     try {
       this.view({ kind: 'status', text: '正在连接本地字幕服务…' });
       const token = this.settings.token!;
@@ -116,20 +151,30 @@ class Activation {
         ? Promise.resolve(this.settings.profile_id)
         : loadCatalog(token).then(catalog => catalog.default_profile_id);
       const profile = await this.profile;
-      if (this.closed || epoch !== this.epoch) return;
+      if (this.closed || epoch !== this.epoch || this.current?.state !== 'playing') return;
       const ws = new WebSocket(WS);
-      const conn = { ws, epoch, sessionId: undefined as string | undefined, finishing: false,
+      const conn: Connection = { ws, epoch, finishing: false,
         timer: window.setTimeout(() => this.stop('service_unreachable'), 20000) };
       this.socket = conn;
       const current = () => !this.closed && this.socket === conn && this.epoch === epoch;
       ws.onopen = () => { if (current()) ws.send(JSON.stringify(start(profile, token))); };
       ws.onmessage = ({ data }) => {
-        if (!current()) return;
+        if (!current() && !conn.retire) return;
         const event = serverEvent(data);
-        if (!event) { this.stop('invalid_message'); return; }
+        if (!event) {
+          if (conn.retire) conn.retire();
+          else this.stop('invalid_message');
+          return;
+        }
+        if (conn.sessionId && event.session_id !== conn.sessionId &&
+            !(event.type === 'error' && event.session_id === undefined)) return;
         if (SUBTITLE_DIAGNOSTICS && (event.type === 'ready' || event.type === 'caption' || event.type === 'caption_delta' || event.type === 'caption_discard' || event.type === 'finished')) {
           console.debug('subtitle-diagnostic', JSON.stringify({ stage: 'ws_received',
             t: performance.timeOrigin + performance.now(), epoch, ...event }));
+        }
+        if (conn.retire) {
+          if (event.type === 'finished' || event.type === 'error') conn.retire();
+          return;
         }
         if (event.type === 'error') {
           if (conn.sessionId && event.session_id !== conn.sessionId) return;
@@ -165,7 +210,10 @@ class Activation {
           retiredAt = performance.now();
         }
       };
-      ws.onclose = () => { if (current()) this.stop('service_unreachable'); };
+      ws.onclose = () => {
+        if (conn.retire) conn.retire();
+        else if (current()) this.stop('service_unreachable');
+      };
     } catch (error) {
       if (!this.closed && this.epoch === epoch) this.stop(error instanceof Error ? error.message : 'service_unreachable');
     }

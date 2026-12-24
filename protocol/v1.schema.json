@@ -20,6 +20,9 @@
       "$ref": "#/$defs/finish"
     },
     {
+      "$ref": "#/$defs/cancel"
+    },
+    {
       "$ref": "#/$defs/finished"
     },
     {
@@ -212,6 +215,18 @@
       "properties": {
         "type": {
           "const": "finish"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "cancel": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "cancel"
         }
       },
       "required": [
