@@ -365,3 +365,107 @@ def test_llama_server_mt_adapter_cmd_and_no_mmproj(tmp_path):
     entry = resolve_model("index-translate-2b-q4km", reg)
     assert entry["precision"] == "Q4_K_M"
     assert len(entry["artifacts"]) == 1
+
+
+def test_gold_frozen_blocks_keep_asr_misses_and_count_unreferenced_outputs():
+    from p0.stage8_eval.bench_mt import chrf2_standard_0_100, run_mt_cues, sampled_block_starts
+    from subtitle_service.quality_types import TranslationResult
+
+    class Adapter:
+        def translate_turn(self, text_ja, **kwargs):
+            return TranslationResult(text_ja, "eos", {"latency_ms": 10.0}, valid=True)
+
+    def cue(idx, start, end, text):
+        return {"cue_idx": idx, "start_s": start, "end_s": end, "clean_text": text}
+
+    # A midpoint exactly at 30s belongs to the second block. The third block
+    # has no gold; the fourth has gold but no ASR/MT attempt at all.
+    gold = [
+        cue(101, 1, 2, "甲乙"),
+        cue(102, 29, 31, "丙丁"),
+        cue(103, 91, 92, "戊己"),
+    ]
+    observed = [
+        cue(1, 1, 2, "甲乙"),
+        cue(2, 29, 31, "丙丁"),
+        cue(3, 61, 62, "误报"),
+    ]
+    out = run_mt_cues(Adapter(), observed, gold, main_end_s=120)
+    s = out["summary"]
+    raw, valid, delivered = s["diagnostic_raw"], s["valid_only"], s["delivered"]
+    assert raw["reference_block_denominator"] == 2
+    assert raw["reference_cue_denominator"] == 2
+    assert raw["chrf2_blocks_30s_mean"] == raw["chrf2_full_concat"] == 100.0
+    assert valid["reference_cue_denominator"] == valid["scored_valid_cue_count"] == 2
+    assert valid["reference_block_denominator"] == 2
+    assert valid["chrf2_full_concat"] == 100.0
+    assert delivered["reference_block_denominator"] == delivered["reference_cue_denominator"] == 3
+    assert delivered["missing_asr_blocks"] == 1
+    assert delivered["chrf2_blocks_30s_mean"] == 66.6667
+    assert delivered["chrf2_full_concat"] == chrf2_standard_0_100("甲乙丙丁", "甲乙丙丁戊己")
+    assert s["legacy_chrf4_fmean_0_1"]["blocks_30s_mean"] == 0.6667
+    assert s["legacy_chrf4_fmean_0_1"]["by_15m"]["15-30m"] is None
+    assert s["sacrebleu_chrf2_0_100"]["blocks_30s_mean"] == 66.6667
+    assert s["unreferenced_outputs"] == {
+        "blocks_with_attempts": 1,
+        "raw_nonempty_blocks": 1,
+        "delivered_nonempty_blocks": 1,
+        "raw_nonempty_cues": 1,
+        "delivered_nonempty_cues": 1,
+    }
+    assert out["quality_blocks_30s"][-1] == {
+        "start_s": 90, "reference_cue_ids": [103], "attempted_cue_ids": [],
+        "valid_cue_ids": [], "diagnostic_raw_chrf2": None, "delivered_chrf2": 0.0,
+    }
+    assert out["unreferenced_blocks_30s"][0]["cue_ids"] == [3]
+
+    # Planned sparse samples own a fixed scope, even if an intended block
+    # subsequently has no output. A gold block outside that scope is excluded.
+    planned = [observed[0], observed[1]]
+    sparse = run_mt_cues(
+        Adapter(), observed[:1], gold, main_end_s=120,
+        scoring_block_starts=sampled_block_starts(planned),
+    )["summary"]
+    assert sparse["scoring_scope"] == "sampled_blocks"
+    assert sparse["sampled_block_starts"] == [0, 30]
+    assert sparse["delivered"]["reference_block_denominator"] == 2
+    assert sparse["delivered"]["chrf2_blocks_30s_mean"] == 50.0
+
+
+def test_gold_frozen_blocks_distinguish_no_reference_from_no_asr():
+    from p0.stage8_eval.bench_mt import run_mt_cues
+
+    gold = [{"cue_idx": 1, "start_s": 1, "end_s": 2, "clean_text": "汉字"}]
+    no_asr = run_mt_cues(None, [], gold, main_end_s=30)["summary"]
+    assert no_asr["diagnostic_raw"]["chrf2_blocks_30s_mean"] is None
+    assert no_asr["valid_only"]["chrf2_full_concat"] is None
+    assert no_asr["delivered"]["reference_block_denominator"] == 1
+    assert no_asr["delivered"]["chrf2_blocks_30s_mean"] == 0.0
+    assert no_asr["delivered"]["chrf2_full_concat"] == 0.0
+
+    no_gold = run_mt_cues(None, [], [], main_end_s=30)["summary"]
+    assert no_gold["delivered"]["reference_block_denominator"] == 0
+    assert no_gold["delivered"]["chrf2_blocks_30s_mean"] is None
+    assert no_gold["delivered"]["chrf2_full_concat"] is None
+    assert no_gold["valid_rate"] is None
+
+
+def test_m2_experiment_key_versions_block_scorer_and_sample_cohort(tmp_path, monkeypatch):
+    from p0.stage8_eval import run_t5_batch2
+
+    cohort = tmp_path / "cohort.json"
+    cohort.write_text("first frozen cohort", encoding="utf-8")
+    monkeypatch.setattr(run_t5_batch2, "STRATIFIED_120_PATH", cohort)
+    entry = {"key": "qwen4b-q8", "revision": "a" * 40}
+
+    def key():
+        return run_t5_batch2.m2_experiment_key(
+            entry, dataset_sha256="jp", gold_sha256="zh", cohort_name="stratified_120",
+        )
+
+    current = key()
+    monkeypatch.setattr(run_t5_batch2, "MT_BLOCK_SCORER_VERSION", "previous")
+    old_scorer = key()
+    assert old_scorer != current
+    cohort.write_text("changed frozen cohort", encoding="utf-8")
+    assert key() != old_scorer

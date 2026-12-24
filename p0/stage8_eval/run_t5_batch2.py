@@ -20,7 +20,13 @@ import numpy as np  # noqa: E402
 from huggingface_hub import HfApi, snapshot_download  # noqa: E402
 
 from p0.stage8_eval.bench_asr import run_asr_units  # noqa: E402
-from p0.stage8_eval.bench_mt import CHRF2_STANDARD_SIGNATURE, mt_arm_identity, run_mt_cues  # noqa: E402
+from p0.stage8_eval.bench_mt import (  # noqa: E402
+    CHRF2_STANDARD_SIGNATURE,
+    MT_BLOCK_SCORER_VERSION,
+    mt_arm_identity,
+    run_mt_cues,
+    sampled_block_starts,
+)
 from p0.stage8_eval.contracts import canonical_json_sha256, sha256_file  # noqa: E402
 from p0.stage8_eval.model_adapters import (  # noqa: E402
     Qwen3AsrMlxAdapter,
@@ -28,7 +34,7 @@ from p0.stage8_eval.model_adapters import (  # noqa: E402
     WhisperMlxAdapter,
     resolve_model,
 )
-from p0.stage8_eval.run_t3_batch2 import load_stratified_120_cues  # noqa: E402
+from p0.stage8_eval.run_t3_batch2 import STRATIFIED_120_PATH, load_stratified_120_cues  # noqa: E402
 from subtitle_service.local_pipeline import Qwen3Translator  # noqa: E402
 
 PERF_PROBE = Path(__file__).resolve().parents[1] / "perf_probe"
@@ -80,6 +86,8 @@ def m2_experiment_key(
         "cohort_name": cohort_name,
         "max_output_tokens": int(max_output_tokens),
         "scorer_signature": scorer_signature,
+        "block_scorer_version": MT_BLOCK_SCORER_VERSION,
+        "cohort_sha256": sha256_file(STRATIFIED_120_PATH) if cohort_name == "stratified_120" else None,
     })
 
 
@@ -249,7 +257,10 @@ def screen_m2_q8(
         max_tokens=max_toks,
     )
     try:
-        smoke = run_mt_cues(ad, cues_hard18, gold_zh, context_turns=0, max_tokens=max_toks, hard_cue_ids=hard_ids)
+        smoke = run_mt_cues(
+            ad, cues_hard18, gold_zh, context_turns=0, max_tokens=max_toks,
+            hard_cue_ids=hard_ids, scoring_block_starts=sampled_block_starts(cues_hard18),
+        )
         if smoke["summary"]["valid_count"] < 16:
             return {
                 "run_status": "COMPLETED",
@@ -259,7 +270,10 @@ def screen_m2_q8(
                 "config": dict(LOCKED_M2_CONFIG),
                 "smoke_summary": smoke["summary"],
             }
-        res_120 = run_mt_cues(ad, cues_120, gold_zh, context_turns=ctx_turns, max_tokens=max_toks, hard_cue_ids=hard_ids)
+        res_120 = run_mt_cues(
+            ad, cues_120, gold_zh, context_turns=ctx_turns, max_tokens=max_toks,
+            hard_cue_ids=hard_ids, scoring_block_starts=sampled_block_starts(cues_120),
+        )
         res_654 = run_mt_cues(ad, jp_dialogue, gold_zh, context_turns=ctx_turns, max_tokens=max_toks, main_end_s=MAIN_END_S, hard_cue_ids=hard_ids)
     finally:
         ad.close()

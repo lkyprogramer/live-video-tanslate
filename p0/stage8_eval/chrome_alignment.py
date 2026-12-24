@@ -89,6 +89,12 @@ def _media_to_performance(
     return point, max(point - low_perf, high_perf - point)
 
 
+def _overlaps_unit(start: float, end: float, a: float, b: float, sample_rate: int) -> bool:
+    """Use the same audio attribution rule for structural and human-reviewed cues."""
+    return (start <= (a + b) / 2 < end
+            or min(end, b) - max(start, a) >= max(sample_rate * 0.10, (end - start) * 0.45))
+
+
 def summarize_chrome_units(
     units: list[dict[str, Any]],
     cdp_rows: list[dict[str, Any]],
@@ -98,6 +104,8 @@ def summarize_chrome_units(
     *,
     sample_rate: int,
     max_clock_uncertainty_ms: float,
+    judgments: list[dict[str, Any]] | None = None,
+    scene_spans: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Pair DOM and wire caption by identity and project overlapping cues onto fixed SRT units."""
     eligible = [unit for unit in units if unit.get("eligible") is True]
@@ -186,8 +194,7 @@ def summarize_chrome_units(
         start, end = unit["start_sample"], unit["end_sample"]
         matched = [
             (index, event) for a, b, index, event in delivered
-            if start <= (a + b) / 2 < end
-            or min(end, b) - max(start, a) >= max(sample_rate * 0.10, (end - start) * 0.45)
+            if _overlaps_unit(start, end, a, b, sample_rate)
         ]
         last_index, last_final = max(matched, key=lambda item: item[1]["perf_now_ms"], default=(None, None))
         anchor = _media_to_performance(clock, media_values, end / sample_rate)
@@ -209,12 +216,31 @@ def summarize_chrome_units(
     values = [row["unit_end_to_final_dom_ms"] for row in results]
     successes = [value for value in values if value is not None and math.isfinite(value)]
     visible_n = sum(row["outcome"] == "visible" for row in results)
+    scene_spans_captured = None
+    if scene_spans is not None:
+        def span_captured(span):
+            start, end = span.get("start_sample"), span.get("end_sample")
+            if (type(start) is not int or type(end) is not int
+                    or not 0 <= start < end <= source.size):
+                return False
+            if offset > start or capture.size * scale + offset < end:
+                return False
+            anchors = [_media_to_performance(clock, media_values, sample / sample_rate)
+                       for sample in (start, end)]
+            return all(anchor is not None and anchor[1] <= max_clock_uncertainty_ms for anchor in anchors)
+        scene_spans_captured = bool(scene_spans) and all(span_captured(span) for span in scene_spans)
+    review = None if judgments is None else _summarize_review(
+        eligible, judgments, cdp_rows, sid, epoch, clock, media_values,
+        scale, offset, capture.size, sample_rate, max_clock_uncertainty_ms,
+    )
     return {
+        "review": review,
         "status": "MEASURED" if not unknown_clock_n else "BLOCKED",
         "reason": "UNIT_END_BROWSER_CLOCK_UNCERTAINTY" if unknown_clock_n else None,
         "method": "srt-cue-overlap-structural-v1",
         "pcm_alignment": mapping,
         "all_unit_audio_spans_captured": audio_spans_captured,
+        "all_scene_audio_spans_captured": scene_spans_captured,
         "eligible_n": len(values),
         "structural_visible_n": visible_n,
         "structural_visible_rate": visible_n / len(values),
@@ -223,6 +249,136 @@ def summarize_chrome_units(
         "unit_end_to_final_dom_p50_ms": None if unknown_clock_n else nearest_rank_quantile(values, 0.50),
         "unit_end_to_final_dom_p95_ms": None if unknown_clock_n else nearest_rank_quantile(values, 0.95),
         "success_only_p95_ms": nearest_rank_quantile(successes, 0.95),
-        "first_useful_rate": None,
+        "first_useful_rate": review.get("availability", {}).get("first_useful_rate") if review else None,
         "units": results,
+    }
+
+
+def _summarize_review(
+    units, judgments, cdp_rows, sid, epoch, clock, media_values,
+    scale, offset, capture_size, sample_rate, uncertainty_limit,
+):
+    """Resolve finalized human judgments to actual visible revisions and fixed unit clocks."""
+    def blocked(reason):
+        return {"status": "BLOCKED", "reason": reason}
+
+    by_unit = {}
+    for judgment in judgments:
+        uid = judgment.get("unit_id")
+        if uid in by_unit:
+            return blocked("DUPLICATE_FINALIZED_JUDGMENT")
+        by_unit[uid] = judgment
+    if set(by_unit) != {unit["unit_id"] for unit in units}:
+        return blocked("JUDGMENT_UNIT_SET_MISMATCH")
+
+    wire = defaultdict(list)
+    visible = {}
+    for index, event in enumerate(cdp_rows, 1):
+        key = _caption_key(event)
+        if key is None or key[:2] != (sid, epoch):
+            continue
+        stage = event.get("stage")
+        kind = "final" if event.get("type") == "caption" else event.get("delta_kind")
+        if stage == "ws_received" and kind in {"final", "preview", "final_token_stream"}:
+            if type(event.get("t")) not in (int, float) or not math.isfinite(event["t"]):
+                return blocked("MISSING_WIRE_ABSOLUTE_CLOCK")
+            wire[key, kind, event.get("text_zh")].append(event)
+        elif stage in {"dom_visible", "dom_update"} and event.get("text_zh"):
+            event_id = event.get("event_id", str(index))
+            if event_id in visible:
+                return blocked("DUPLICATE_DOM_EVENT_ID")
+            if type(event.get("t")) not in (int, float) or not math.isfinite(event["t"]):
+                return blocked("MISSING_DOM_ABSOLUTE_CLOCK")
+            visible[event_id] = event
+
+    rows = []
+    for unit in units:
+        judgment = by_unit[unit["unit_id"]]
+        if (judgment.get("human_verified") is not True or judgment.get("reviewer_type") != "human"
+                or judgment.get("adjudicated") is not True or not judgment.get("reviewer_id")):
+            return blocked("JUDGMENT_NOT_FINALIZED")
+        if (type(judgment.get("severity_max")) is not int or not 0 <= judgment["severity_max"] <= 4
+                or type(judgment.get("critical_miss")) is not bool
+                or type(judgment.get("semantic_flip")) is not bool
+                or not isinstance(judgment.get("protected_fact_errors"), list)
+                or not all(isinstance(fact, str) for fact in judgment["protected_fact_errors"])
+                or judgment.get("outcome") not in {"visible", "empty", "rejected", "timeout", "pipeline_error"}):
+            return blocked("JUDGMENT_QUALITY_FIELDS_MISSING")
+        captions = judgment.get("caption_ids")
+        if not isinstance(captions, list) or not all(isinstance(c, str) for c in captions):
+            return blocked("JUDGMENT_CAPTION_IDS_MISSING")
+        facts = unit.get("protected_facts") or []
+        if not set(judgment["protected_fact_errors"]) <= {fact["fact_id"] for fact in facts}:
+            return blocked("JUDGMENT_PROTECTED_FACT_ID_MISMATCH")
+        start, end = unit["start_sample"], unit["end_sample"]
+        start_anchor = _media_to_performance(clock, media_values, start / sample_rate)
+        end_anchor = _media_to_performance(clock, media_values, end / sample_rate)
+        if any(a is None or a[1] > uncertainty_limit for a in (start_anchor, end_anchor)):
+            return blocked("JUDGMENT_UNIT_CLOCK_UNCERTAIN")
+        row = {"unit_id": unit["unit_id"], "scene_id": unit.get("scene_id"),
+               "severity_max": judgment["severity_max"], "critical_miss": judgment["critical_miss"],
+               "semantic_flip": judgment["semantic_flip"],
+               "protected_fact_errors": judgment["protected_fact_errors"]}
+        times = {}
+        for field, anchor in (("first_useful", start_anchor), ("first_stable", start_anchor), ("final", end_anchor)):
+            ref_field = f"{field}_dom_event_id"
+            if ref_field not in judgment:
+                return blocked("JUDGMENT_DOM_REFERENCE_MISSING")
+            ref = judgment[ref_field]
+            if ref is None:
+                times[field] = None
+                continue
+            if not isinstance(ref, str) or ref not in visible:
+                return blocked("JUDGMENT_DOM_EVENT_NOT_FOUND")
+            event = visible[ref]
+            key = _caption_key(event)
+            # Chrome captures separate extension and page targets. The JSONL arrival
+            # order can differ from the absolute performance.timeOrigin-based clocks.
+            revisions = wire.get((key, event.get("kind"), event.get("text_zh")), [])
+            ws = max((revision for revision in revisions if revision["t"] <= event["t"]),
+                     key=lambda revision: revision["t"], default=None)
+            if ":".join(map(str, key)) not in captions or ws is None:
+                return blocked("JUDGMENT_DOM_CUE_MISMATCH")
+            if field == "final" and event.get("kind") != "final":
+                return blocked("JUDGMENT_FINAL_NOT_FINAL")
+            a, b = ws.get("start_sample"), ws.get("end_sample")
+            if (type(a) is not int or type(b) is not int or not 0 <= a < b <= capture_size
+                    or not _overlaps_unit(start, end, a * scale + offset, b * scale + offset, sample_rate)):
+                return blocked("JUDGMENT_DOM_AUDIO_SPAN_MISMATCH")
+            moment = event.get("perf_now_ms")
+            if type(moment) not in (int, float) or not math.isfinite(moment) or moment < start_anchor[0]:
+                return blocked("INVALID_JUDGMENT_DOM_CLOCK")
+            times[field] = moment
+        if (times["final"] is not None) != (judgment["outcome"] == "visible"):
+            return blocked("JUDGMENT_FINAL_OUTCOME_MISMATCH")
+        if times["final"] is None and times["first_useful"] is None and (
+                judgment["severity_max"] < 3 or not judgment["critical_miss"]):
+            return blocked("JUDGMENT_MISSING_TRANSLATION_SEVERITY")
+        if times["first_stable"] is not None and (times["first_useful"] is None or
+                times["first_stable"] < times["first_useful"]):
+            return blocked("JUDGMENT_USEFUL_STABLE_ORDER")
+        for field, moment in times.items():
+            anchor = end_anchor if field == "final" else start_anchor
+            row[field + "_ms"] = None if moment is None else round(moment - anchor[0], 3)
+        rows.append(row)
+
+    n = len(rows)
+    useful = [row["first_useful_ms"] for row in rows]
+    stable = [row["first_stable_ms"] for row in rows]
+    finals = [row["final_ms"] for row in rows]
+    return {
+        "status": "MEASURED", "eligible_n": n, "units": rows,
+        "availability": {
+            "first_useful_rate": sum(v is not None for v in useful) / n,
+            "final_visible_rate": sum(v is not None for v in finals) / n,
+            "final_by_2000ms_rate": sum(v is not None and v <= 2000 for v in finals) / n,
+        },
+        "dom_latency": {
+            "utterance_first_useful_dom_p50_ms": nearest_rank_quantile(useful, .5),
+            "utterance_first_useful_dom_p95_ms": nearest_rank_quantile(useful, .95),
+            "unit_start_to_first_stable_dom_p50_ms": nearest_rank_quantile(stable, .5),
+            "unit_start_to_first_stable_dom_p95_ms": nearest_rank_quantile(stable, .95),
+            "unit_end_to_final_dom_p50_ms": nearest_rank_quantile(finals, .5),
+            "unit_end_to_final_dom_p95_ms": nearest_rank_quantile(finals, .95),
+        },
     }

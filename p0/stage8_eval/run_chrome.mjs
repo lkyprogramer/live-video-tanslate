@@ -4,10 +4,11 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { createReadStream, createWriteStream, existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 function parseArgs(argv) {
@@ -85,6 +86,11 @@ async function hashFile(path) {
   return hash.digest('hex');
 }
 
+const runnerSha = await hashFile(fileURLToPath(import.meta.url));
+const expectedRunnerSha = manifest.arm?.parameters?.runner_sha256;
+if (expectedRunnerSha !== undefined && runnerSha !== expectedRunnerSha) {
+  throw Error('Executing Chrome runner disagrees with the frozen manifest hash');
+}
 await mkdir(outDir, { recursive: true });
 if (existsSync(join(outDir, 'chrome_run_summary.json'))) throw Error('Choose a new output directory for each run');
 await writeFile(join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
@@ -188,6 +194,7 @@ const readySessions = [];
 const statusErrorMessages = [];
 const diagCounts = {
   first_pcm_sent: 0,
+  cancel_sent: 0,
   ws_received: 0,
   dom_visible: 0,
   dom_update: 0,
@@ -221,11 +228,15 @@ function observeSocket(event) {
     socket.frameErrors.push(p.errorMessage);
     write({ type: 'frame_error', message: p.errorMessage });
   } else if (event.method === 'Network.webSocketFrameSent' && p.response.opcode === 2) {
-    // The start frame contains credentials. Persist only the binary PCM frames.
     socket.pcms++;
     capturedPcmStream.write(JSON.stringify({
       request_id: networkId, session_id: socket.sessionId, pcm_b64: p.response.payloadData,
     }) + '\n');
+  } else if (event.method === 'Network.webSocketFrameSent' && p.response.opcode === 1 && socket.sessionId) {
+    // The initial handshake contains credentials. Record only the known cancellation control.
+    if (p.response.payloadData === '{"type":"cancel"}') {
+      write({ type: 'cancel', session_id: socket.sessionId });
+    }
   } else if (event.method === 'Network.webSocketFrameReceived' && p.response.opcode === 1) {
     let frame;
     try { frame = JSON.parse(p.response.payloadData); }
@@ -245,6 +256,8 @@ function observeSocket(event) {
       case 'error': socket.errors.push(frame.code); break;
     }
     write({ type: frame.type, session_id: frame.session_id, seq: frame.seq, code: frame.code,
+      reason: frame.type === 'caption_discard' ? frame.reason : undefined,
+      text_zh: frame.type === 'caption' ? frame.text_zh : undefined,
       start_sample: frame.start_sample, end_sample: frame.end_sample, delta_kind: frame.delta_kind });
   }
 }
@@ -647,11 +660,25 @@ const summary = {
   duration_s: MAX_PLAY_S,
   output_dir: outDir,
   playback_media_sha256: playbackMediaSha,
+  runner_sha256: runnerSha,
 };
 
 try {
   await cdp('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
   summary.chrome = (await cdp('Browser.getVersion')).product;
+  summary.engine_source = {};
+  for (const name of ['config', 'local_pipeline']) {
+    const path = await realpath(join(ENGINE_ROOT, 'engine/src/subtitle_service', name + '.py'));
+    summary.engine_source[name] = { path, sha256: await hashFile(path) };
+  }
+  if (SUBTITLES_OFF) {
+    // No local service or extension is launched for the off control.
+    const profilePath = manifest.bundle?.profile_path;
+    if (!profilePath || await hashFile(profilePath) !== manifest.bundle.profile_sha256) {
+      throw Error('Control profile source disagrees with the frozen manifest hash');
+    }
+    summary.control_mode = 'subtitles_off';
+  }
 
   if (!SUBTITLES_OFF) {
     const loadedExt = await cdp('Extensions.loadUnpacked', { path: extDir });
@@ -685,6 +712,29 @@ try {
       throw Error('Native ANE library disagrees with the frozen manifest hash');
     }
 
+    // Resolve and fingerprint the exact selected engine profile before starting
+    // inference or playback. A blocked receipt remains screening evidence only.
+    const receiptPath = join(outDir, 'model_asset_receipt.json');
+    const receiptArgs = ['-m', 'p0.stage8_eval.asset_receipt', '--manifest', join(outDir, 'manifest.json'),
+      '--profile', tempTomlPath, '--profile-id', PROFILE_ID, '--output', receiptPath];
+    if (process.env.STAGE8_MODEL_FINGERPRINTS) {
+      receiptArgs.push('--fingerprints', resolve(process.env.STAGE8_MODEL_FINGERPRINTS),
+        '--fingerprint-cache', resolve(process.env.STAGE8_FINGERPRINT_CACHE_ROOT || join(ROOT, '.model-cache')));
+    }
+    try {
+      execFileSync(PYTHON_BIN, receiptArgs, {
+        cwd: ROOT,
+        env: { ...process.env, PYTHONPATH: `${join(ENGINE_ROOT, 'engine/src')}:${ROOT}:${ENGINE_ROOT}`,
+          HF_HOME: CACHE_ROOT, HF_HUB_OFFLINE: '1', PYTHONDONTWRITEBYTECODE: '1' },
+        stdio: 'inherit',
+      });
+      summary.model_asset_receipt_sha256 = await hashFile(receiptPath);
+      summary.model_asset_receipt_status = JSON.parse(await readFile(receiptPath, 'utf8')).status;
+    } catch (error) {
+      summary.model_asset_receipt_status = 'BLOCKED';
+      summary.model_asset_receipt_error = String(error.message);
+    }
+
     const tokenFile = join(scratchDir, 'private.token');
     const modelTrace = join(outDir, 'model.jsonl');
     await writeFile(modelTrace, '');
@@ -699,7 +749,7 @@ try {
       cwd: ENGINE_ROOT,
       env: {
         ...process.env,
-        PYTHONPATH: `${ENGINE_ROOT}:${join(ENGINE_ROOT, 'engine/src')}`,
+        PYTHONPATH: `${join(ENGINE_ROOT, 'engine/src')}:${ENGINE_ROOT}`,
         HF_HOME: CACHE_ROOT,
         SUBTITLE_TOKEN_FILE: tokenFile,
         SUBTITLE_BENCH_TRACE: modelTrace,

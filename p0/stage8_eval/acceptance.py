@@ -53,6 +53,9 @@ def _eval_g0_identity(report: dict[str, Any]) -> tuple[str, list[str]]:
             return "FAIL", reasons
         dur = r.get("duration_s")
         cur_t = r.get("current_time_s")
+        # Chrome's full-video mode uses duration_s=0 and records actual media duration.
+        if dur == 0 and r.get("ended") is True and r.get("media_start_s") == 0:
+            dur = r.get("duration_actual_s")
         if dur is None or float(dur) <= 0.0:
             return "BLOCKED", ["MISSING_PLAYBACK_DURATION"]
         if cur_t is None or float(cur_t) < 0.8 * float(dur):
@@ -104,57 +107,77 @@ def _eval_g2_latency_and_availability(
     *,
     promotion_tier: str,
 ) -> tuple[str, list[str]]:
+    if promotion_tier not in {"default_quality", "default_latency", "opt_in_quality"}:
+        return "BLOCKED", ["UNKNOWN_PROMOTION_TIER"]
     avail_cfg = thresholds.get("availability") or {}
-    tier_cfg = thresholds.get(promotion_tier) or thresholds.get("default_quality") or {}
-
-    cand_av = cand.get("availability") or {}
-    dep_av = dep.get("availability") or {}
-    cand_lat = cand.get("dom_latency") or {}
-    dep_lat = dep.get("dom_latency") or {}
-
-    if not cand_av or not cand_lat:
+    quality_cfg = thresholds.get("default_quality") or {}
+    tier_cfg = (thresholds.get("opt_in_quality") or {}) if promotion_tier == "opt_in_quality" else quality_cfg
+    cand_av, dep_av = cand.get("availability") or {}, dep.get("availability") or {}
+    cand_lat, dep_lat = cand.get("dom_latency") or {}, dep.get("dom_latency") or {}
+    if not cand_av or not cand_lat or not dep_av or not dep_lat:
         return "BLOCKED", ["MISSING_UNIT_ALIGNED_DOM_AVAILABILITY_OR_LATENCY"]
 
-    p95 = cand_lat.get("unit_end_to_final_dom_p95_ms")
-    if p95 is None:
-        return "FAIL", ["MISSING_FINAL_DOM_P95_TREATED_AS_INFINITE"]
+    def finite(value):
+        return type(value) in (int, float) and math.isfinite(value)
 
-    cap_ms = float(tier_cfg.get("unit_end_to_final_dom_p95_cap_ms", 1200.0))
-    if float(p95) > cap_ms:
-        return "FAIL", [f"FINAL_DOM_P95_EXCEEDS_CAP_{cap_ms}"]
-
-    dep_p95 = dep_lat.get("unit_end_to_final_dom_p95_ms")
-    if dep_p95 is None:
-        return "BLOCKED", ["MISSING_DEPLOYED_FINAL_DOM_P95"]
-
-    if promotion_tier == "opt_in_quality":
-        max_delta = float(tier_cfg.get("latency_delta_p95_max_ms", 300.0))
-    else:
-        abs_cap = float(tier_cfg.get("latency_delta_p95_max_ms", 100.0))
-        frac_cap = float(tier_cfg.get("latency_delta_p95_max_fraction", 0.10)) * float(dep_p95)
-        max_delta = min(abs_cap, frac_cap)
-    if float(p95) - float(dep_p95) > max_delta:
-        return "FAIL", ["FINAL_DOM_P95_REGRESSION"]
-
-    final_vis = cand_av.get("final_visible_rate")
-    first_use = cand_av.get("first_useful_rate")
-    by_2000 = cand_av.get("final_by_2000ms_rate")
-    if final_vis is None or first_use is None or by_2000 is None:
-        return "FAIL", ["MISSING_AVAILABILITY_METRICS"]
-    if float(final_vis) < float(avail_cfg.get("final_visible_min", 0.98)):
-        return "FAIL", ["FINAL_VISIBLE_BELOW_MIN"]
-    if float(first_use) < float(avail_cfg.get("first_useful_min", 0.95)):
-        return "FAIL", ["FIRST_USEFUL_BELOW_MIN"]
-    if float(by_2000) < float(avail_cfg.get("final_by_2000ms_min", 0.95)):
-        return "FAIL", ["FINAL_BY_2000MS_BELOW_MIN"]
-
-    dep_vis = dep_av.get("final_visible_rate")
-    if dep_vis is not None and (float(dep_vis) - float(final_vis)) > float(
-        avail_cfg.get("coverage_max_absolute_decrease", 0.005)
+    for metric, limit, reason in (
+        ("final_visible_rate", "final_visible_min", "FINAL_VISIBLE"),
+        ("first_useful_rate", "first_useful_min", "FIRST_USEFUL"),
+        ("final_by_2000ms_rate", "final_by_2000ms_min", "FINAL_BY_2000MS"),
     ):
-        return "FAIL", ["COVERAGE_DROP_EXCEEDS_0_005"]
+        before, after = dep_av.get(metric), cand_av.get(metric)
+        if not all(finite(v) and 0 <= v <= 1 for v in (before, after)):
+            return "BLOCKED", ["MISSING_OR_INVALID_AVAILABILITY_METRICS"]
+        minimum = 0.98 if metric == "final_visible_rate" else 0.95
+        if after < float(avail_cfg.get(limit, minimum)):
+            return "FAIL", [f"{reason}_BELOW_MIN"]
+        if before - after > float(avail_cfg.get("coverage_max_absolute_decrease", .005)) + 1e-12:
+            return "FAIL", [f"{reason}_COVERAGE_DROP_EXCEEDS_LIMIT"]
 
-    return "PASS", ["G2_AVAILABILITY_AND_LATENCY_OK"]
+    final_key = "unit_end_to_final_dom_p95_ms"
+    useful_keys = ("utterance_first_useful_dom_p50_ms", "utterance_first_useful_dom_p95_ms")
+    for key in (final_key, *useful_keys):
+        if key not in cand_lat or key not in dep_lat:
+            return "BLOCKED", ["MISSING_FIRST_USEFUL_OR_FINAL_DOM_LATENCY"]
+        after, before = cand_lat[key], dep_lat[key]
+        if after is None:
+            return "FAIL", ["MISSING_FINAL_DOM_P95_TREATED_AS_INFINITE" if key == final_key else "FIRST_USEFUL_DOM_TREATED_AS_INFINITE"]
+        if not finite(after) or (before is not None and not finite(before)):
+            return "BLOCKED", ["INVALID_DOM_LATENCY"]
+
+    final_cap = 1500 if promotion_tier == "opt_in_quality" else 1200
+    if cand_lat[final_key] > float(tier_cfg.get("unit_end_to_final_dom_p95_cap_ms", final_cap)):
+        return "FAIL", ["FINAL_DOM_P95_EXCEEDS_CAP"]
+
+    def permitted_delta(baseline, *, first_useful=False):
+        if promotion_tier == "opt_in_quality":
+            key = "first_useful_delta_p95_max_ms" if first_useful else "latency_delta_p95_max_ms"
+            return float(tier_cfg.get(key, 300))
+        absolute = float(quality_cfg.get("latency_delta_p95_max_ms", 100))
+        if baseline <= 0:
+            return absolute
+        return min(absolute, float(quality_cfg.get("latency_delta_p95_max_fraction", .10)) * baseline)
+
+    before_final = dep_lat[final_key]
+    if before_final is not None and cand_lat[final_key] - before_final > permitted_delta(before_final):
+        return "FAIL", ["FINAL_DOM_P95_REGRESSION"]
+    if promotion_tier == "default_latency":
+        lat_cfg = thresholds.get("default_latency") or {}
+        for quantile, key in zip(("p50", "p95"), useful_keys):
+            before = dep_lat[key]
+            if before is None or before <= 0:
+                return "INCONCLUSIVE", ["FIRST_USEFUL_BASELINE_NONFINITE_OR_NONPOSITIVE"]
+            minimum = float(lat_cfg.get(f"first_useful_{quantile}_relative_reduction_min", .20))
+            if cand_lat[key] > before * (1 - minimum):
+                return "FAIL", [f"FIRST_USEFUL_{quantile.upper()}_IMPROVEMENT_BELOW_MIN"]
+    else:
+        before = dep_lat[useful_keys[1]]
+        if before is not None and cand_lat[useful_keys[1]] - before > permitted_delta(before, first_useful=True):
+            return "FAIL", ["FIRST_USEFUL_P95_REGRESSION"]
+    reasons = ["G2_AVAILABILITY_AND_LATENCY_OK"]
+    if any(dep_lat[key] is None for key in (final_key, *useful_keys)):
+        reasons.append("NONFINITE_BASELINE")
+    return "PASS", reasons
 
 
 def _eval_g3_resources(
@@ -196,7 +219,7 @@ def _eval_g4_quality_and_review(
     *,
     promotion_tier: str,
 ) -> tuple[str, list[str]]:
-    qual_cfg = thresholds.get(promotion_tier) or thresholds.get("default_quality") or {}
+    qual_cfg = thresholds.get("default_quality") or {}
     human_review = report.get("human_review")
     holdout = report.get("holdout")
 
@@ -212,7 +235,9 @@ def _eval_g4_quality_and_review(
 
     if not isinstance(holdout, dict):
         return "BLOCKED", ["HOLDOUT_MISSING"]
-    if int(holdout.get("reuse_count", 1) or 1) > 1:
+    if type(holdout.get("reuse_count")) is not int or holdout["reuse_count"] < 1:
+        return "BLOCKED", ["MISSING_HOLDOUT_REUSE_COUNT"]
+    if holdout["reuse_count"] > 1:
         return "FAIL", ["HOLDOUT_REUSED_MORE_THAN_ONCE"]
     if not isinstance(human_review, dict) or not human_review.get("verified"):
         return "INCONCLUSIVE", ["QUALITY_REVIEW_MISSING"]
@@ -221,10 +246,33 @@ def _eval_g4_quality_and_review(
 
     rel_red = holdout.get("critical_error_relative_reduction")
     pb = holdout.get("paired_bootstrap") or {}
-    if int(pb.get("n", 0) or 0) <= 0:
+    if int(pb.get("n", 0) or 0) < int(thresholds.get("required_holdout_scenes", 10)):
         return "BLOCKED", ["HOLDOUT_EMPTY_SAMPLE_SIZE"]
+    for field, threshold, default in (
+        ("duration_minutes", "required_holdout_minutes", 15),
+        ("programs_or_episodes", "required_holdout_programs_or_episodes", 1),
+    ):
+        value = holdout.get(field)
+        if type(value) not in (int, float) or not math.isfinite(value) or value < thresholds.get(threshold, default):
+            if field == "duration_minutes" and holdout.get("duration_measurement") == "dialogue_union_lower_bound":
+                return "BLOCKED", ["HOLDOUT_CONTINUOUS_SCENE_DURATION_UNVERIFIED"]
+            return "BLOCKED", ["HOLDOUT_INSUFFICIENT_DURATION_OR_PROGRAMS"]
+    for field in ("semantic_miss_increase", "semantic_flip_increase"):
+        delta = human_review.get(field)
+        if type(delta) not in (int, float) or not math.isfinite(delta):
+            return "BLOCKED", ["MISSING_QUALITY_REGRESSION_METRICS"]
+        if delta > 0:
+            return "FAIL", [field.upper()]
+    if promotion_tier == "default_latency":
+        for field in ("critical_error_increase", "withdrawal_increase"):
+            delta = human_review.get(field)
+            if type(delta) not in (int, float) or not math.isfinite(delta):
+                return "BLOCKED", ["MISSING_QUALITY_REGRESSION_METRICS"]
+            if delta > 0:
+                return "FAIL", [field.upper()]
+        return "PASS", ["G4_QUALITY_AND_REVIEW_OK"]
     ci_low = pb.get("ci95_low")
-    if rel_red is None or ci_low is None:
+    if type(rel_red) not in (int, float) or type(ci_low) not in (int, float) or not math.isfinite(rel_red) or not math.isfinite(ci_low):
         return "INCONCLUSIVE", ["QUALITY_STATISTICAL_DATA_MISSING"]
     min_red = float(qual_cfg.get("critical_error_relative_reduction_min", 0.25))
     if float(rel_red) < 0.0:
@@ -317,7 +365,7 @@ def evaluate_gates(
     *,
     promotion_tier: str = "default_quality",
 ) -> dict[str, Any]:
-    """Evaluate release gates; never defaults missing evidence to PASS."""
+    """Evaluate the single paired cohort; aggregate.evaluate_release combines mandatory independent evidence."""
     roles = report.get("roles") or {}
     g0_status, g0_reasons = _eval_g0_identity(report)
 
@@ -336,6 +384,7 @@ def evaluate_gates(
         stability_verdict = _worst_verdict([g0_status])
         return {
             "schema_version": "stage8-t7-acceptance-v1",
+            "scope": "single_cohort_screening",
             "promotion_tier": promotion_tier,
             "verdict": verdict,
             "stability_verdict": stability_verdict,
@@ -361,6 +410,7 @@ def evaluate_gates(
     stability_verdict = _worst_verdict([g0_status, g1_status, g3_status])
     return {
         "schema_version": "stage8-t7-acceptance-v1",
+        "scope": "single_cohort_screening",
         "promotion_tier": promotion_tier,
         "verdict": verdict,
         "stability_verdict": stability_verdict,

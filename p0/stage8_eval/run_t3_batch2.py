@@ -8,11 +8,11 @@ import sys
 import time
 from typing import Any
 
-from p0.stage8_eval.bench_mt import run_mt_cues
+from p0.stage8_eval.bench_mt import run_mt_cues, sampled_block_starts
 from p0.stage8_eval.model_adapters import Qwen3MlxMTAdapter
 from subtitle_service.local_pipeline import Qwen3Translator
 
-MAIN_ROOT = Path("/Users/luo/Documents/github/jp-live-video-tanslate")
+MAIN_ROOT = Path(__file__).resolve().parents[2]
 PERF_PROBE = Path(__file__).resolve().parents[1] / "perf_probe"
 sys.path.insert(0, str(PERF_PROBE))
 
@@ -131,6 +131,7 @@ def main() -> int:
                 max_tokens=256,
                 main_end_s=MAIN_END_S,
                 hard_cue_ids=hard_ids,
+                scoring_block_starts=sampled_block_starts(cues_120),
             )
         finally:
             ad.close()

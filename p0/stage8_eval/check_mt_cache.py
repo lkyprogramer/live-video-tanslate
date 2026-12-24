@@ -128,12 +128,20 @@ def run_cache_audit(
     *,
     snapshot_dir: Path | None = None,
     translator: str = "auto",
+    pass_speaker: bool = False,
 ) -> dict[str, Any]:
     snap = snapshot_dir or _resolve_mt_snapshot(manifest)
     ctx_turns = int(((manifest.get("arm") or {}).get("parameters") or {}).get("context_turns", 4))
     tr_kind = _resolve_translator_kind(manifest, snap, requested=translator)
     translator_cls = HyMt3Translator if tr_kind == "hy_mt3" else Qwen3Translator
-    tr = translator_cls(snap, context_turns=ctx_turns)
+    orig_class_prompt = translator_cls.SYSTEM_PROMPT
+    tr = translator_cls(
+        snap,
+        context_turns=ctx_turns,
+        pass_speaker=pass_speaker,
+        has_glossary=pass_speaker,
+    )
+    class_prompt_clean = translator_cls.SYSTEM_PROMPT == orig_class_prompt
     if tr_kind == "hy_mt3":
         assert tr._eos_ids == {120020}, f"Expected Hy-MT3 EOS {{120020}}, got {tr._eos_ids}"
         assert float(tr.REPETITION_PENALTY) == 1.05
@@ -551,13 +559,80 @@ def run_cache_audit(
         )
     )
 
+    if pass_speaker:
+        import re as _re
+        sess_spk = tr.new_session()
+        spk_lines = [
+            ("19_spk_s01_glossary", "[S01] 日本群島地点の本を注文したいんですが。\n（术语：本を注文=订书）", 0, 32000),
+            ("20_spk_s02_reply", "[S02] はい、税込で6825円になります。", 32000, 64000),
+            ("21_spk_s01_confirm", "[S01] じゃあそれでお願いします。", 64000, 96000),
+            ("22_spk_s02_close", "[S02] かしこまりました。", 96000, 128000),
+            ("23_spk_sliding_trim", "[S01] ありがとうございます。", 128000, 160000),
+        ]
+        tag_re = _re.compile(r"\[S\d*|[（(]术语")
+        for cid, txt, st_s, en_s in spk_lines:
+            hist_snap, hist_reason = select_effective_history(
+                list(sess_spk.history),
+                max_turns=sess_spk.max_turns,
+                turns_count=sess_spk.turns,
+                last_end_sample=sess_spk.last_end_sample,
+                start_sample=st_s,
+                history_extra_tokens=tr._canonical_history_extra_tokens(list(sess_spk.history)),
+            )
+            exp_ids = canonical_prompt_ids(tr.tokenizer, canonical_messages(tr.SYSTEM_PROMPT, hist_snap, txt))
+            fresh_t, fresh_lp, fresh_stop = _run_fresh_canonical(tr, exp_ids)
+            capture.clear()
+            deltas: list[str] = []
+            cached_t = tr.translate(sess_spk, txt, start_sample=st_s, end_sample=en_s, on_delta=deltas.append)
+            act_ids = capture.get("actual_prompt_ids", [])
+            div_sp = first_token_divergence(exp_ids, act_ids)
+            mld, rld, t1 = _compare_logits(capture.get("first_lp"), fresh_lp)
+            stop_reason = str((tr.last_translate_meta or {}).get("stop_reason", ""))
+            ledger_synced = len(tr._cache_tokens) == int(tr._prompt_cache[0].offset)
+            no_leak = (not tag_re.search(cached_t)) and all(not tag_re.search(d) for d in deltas)
+            trim_ok = (cid != "23_spk_sliding_trim") or (sess_spk.max_turns > 4) or (hist_reason == "rolling_trim")
+            ok = bool(
+                div_sp is None
+                and ledger_synced
+                and stop_reason == "eos"
+                and fresh_stop == "eos"
+                and bool(cached_t)
+                and (t1 is True)
+                and cached_t == fresh_t
+                and no_leak
+                and trim_ok
+            )
+            audits.append(
+                CacheAudit(
+                    case_id=cid,
+                    expected_ids_hash=token_ids_sha256(exp_ids),
+                    actual_ids_hash=token_ids_sha256(act_ids),
+                    expected_offset=len(exp_ids),
+                    actual_offset=int(capture.get("actual_offset_before_gen", -1)),
+                    stop_reason=stop_reason,
+                    first_divergence=div_sp,
+                    parity_pass=ok,
+                    cached_text=cached_t,
+                    fresh_text=fresh_t,
+                    max_logit_diff=mld,
+                    rms_logit_diff=rld,
+                    top1_match=t1,
+                    notes=(
+                        f"pass_speaker=True,no_tag_leak={no_leak},ledger_synced={ledger_synced},"
+                        f"hist_reason={hist_reason},deltas={len(deltas)}"
+                    ),
+                )
+            )
+
     tr._generate_step = orig_step
 
     all_ids_exact = all(a.first_divergence is None for a in audits)
-    all_pass = all(a.parity_pass for a in audits)
+    all_pass = all(a.parity_pass for a in audits) and class_prompt_clean
     return {
         "schema_version": "stage8-mt-cache-audit-v1",
         "translator_class": translator_cls.__name__,
+        "pass_speaker": bool(pass_speaker),
+        "class_system_prompt_clean": bool(class_prompt_clean),
         "eos_ids": sorted(int(x) for x in tr._eos_ids),
         "repetition_penalty": float(tr.REPETITION_PENALTY),
         "model_snapshot": str(snap),
@@ -588,6 +663,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--translator", choices=("auto", "hy_mt3", "qwen3"), default="auto")
+    parser.add_argument("--pass-speaker", action="store_true")
     args = parser.parse_args(argv)
 
     manifest = load_manifest(args.manifest)
@@ -597,7 +673,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     args.out.mkdir(parents=True, exist_ok=True)
-    report = run_cache_audit(manifest, translator=args.translator)
+    report = run_cache_audit(manifest, translator=args.translator, pass_speaker=args.pass_speaker)
     out_file = args.out / "cache_audit.json"
     out_file.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     sys.stdout.write(

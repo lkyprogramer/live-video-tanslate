@@ -45,6 +45,8 @@ def legacy_chrf4_score(hyp: str, ref: str, *, max_n: int = 4, beta: float = 2.0)
     return round(total_f / max(1, used_n), 4)
 
 
+MT_BLOCK_SCORER_VERSION = "gold-frozen-30s-v1"
+
 CHRF2_STANDARD_SIGNATURE = "nrefs:1|case:mixed|eff:yes|nc:6|nw:0|space:no|version:pure-py-chrf2-v3-sacrebleu-parity"
 
 
@@ -101,6 +103,11 @@ def mt_arm_identity(
     })
 
 
+def sampled_block_starts(cues: list[dict[str, Any]]) -> set[int]:
+    """Freeze block scope from planned source samples, never from attempted outputs."""
+    return {int((cue["start_s"] + cue["end_s"]) * 0.5 // 30) * 30 for cue in cues}
+
+
 def run_mt_cues(
     adapter,
     cues: list[dict[str, Any]],
@@ -111,6 +118,7 @@ def run_mt_cues(
     gap_reset_s: float = 12.0,
     main_end_s: float = 2690.0,
     hard_cue_ids: set[int] | None = None,
+    scoring_block_starts: set[int] | None = None,
 ) -> dict[str, Any]:
     """Translate ordered cues serially, enforcing past-accepted-only history and retaining all failures."""
     accepted_history: list[tuple[str, str]] = []
@@ -168,8 +176,8 @@ def run_mt_cues(
             "metrics": res.metrics,
         })
 
-    # Score legacy 30s blocks + full concat + standard chrF2 0-100 across raw / valid-only / delivered layers.
-    # Retaining empty outputs for invalid rows inside sampled blocks ensures failures stay in the fixed denominator.
+    # Assign cues and reference sentences by midpoint, once per 30s block.
+    # Reference-bearing blocks define the delivered denominator independently of ASR output.
     legacy_30s_deliv: list[float] = []
     std_30s_deliv: list[float] = []
     std_30s_raw: list[float] = []
@@ -177,50 +185,89 @@ def run_mt_cues(
     active_deliv_parts: list[str] = []
     active_raw_parts: list[str] = []
     active_gold_parts: list[str] = []
+    raw_gold_parts: list[str] = []
+    active_rows: list[dict[str, Any]] = []
+    active_gold: list[dict[str, Any]] = []
+    quality_blocks: list[dict[str, Any]] = []
+    unreferenced_blocks: list[dict[str, Any]] = []
     for b0 in range(0, int(main_end_s), 30):
+        if scoring_block_starts is not None and b0 not in scoring_block_starts:
+            continue
         b1 = b0 + 30
-        has_cue = any(b0 <= (r["start_s"] + r["end_s"]) * 0.5 < b1 for r in rows)
-        if not has_cue:
+        block_rows = [r for r in rows if b0 <= (r["start_s"] + r["end_s"]) * 0.5 < b1]
+        block_gold = [
+            g for g in gold_zh
+            if b0 <= (g["start_s"] + g["end_s"]) * 0.5 < b1
+        ]
+        if not norm_zh_legacy("".join(g["clean_text"] for g in block_gold)):
+            if block_rows:
+                unreferenced_blocks.append({
+                    "start_s": b0,
+                    "cue_ids": [r["cue_idx"] for r in block_rows],
+                    "raw_nonempty_cues": sum(bool(r["oracle_zh"].strip()) for r in block_rows),
+                    "delivered_nonempty_cues": sum(bool(r["delivered_zh"].strip()) for r in block_rows),
+                })
             continue
-        deliv_blk = "".join(r["delivered_zh"] for r in rows if b0 <= (r["start_s"] + r["end_s"]) * 0.5 < b1)
-        raw_blk = "".join(r["oracle_zh"] for r in rows if b0 <= (r["start_s"] + r["end_s"]) * 0.5 < b1)
-        g_blk = "".join(g["clean_text"] for g in gold_zh if b0 <= (g["start_s"] + g["end_s"]) * 0.5 < b1)
-        if not norm_zh_legacy(g_blk):
-            continue
+
+        deliv_blk = "".join(r["delivered_zh"] for r in block_rows)
+        raw_blk = "".join(r["oracle_zh"] for r in block_rows)
+        g_blk = "".join(g["clean_text"] for g in block_gold)
+        active_rows.extend(block_rows)
+        active_gold.extend(block_gold)
         active_deliv_parts.append(deliv_blk)
-        active_raw_parts.append(raw_blk)
         active_gold_parts.append(g_blk)
         l_sc = legacy_chrf4_score(deliv_blk, g_blk)
-        std_30s_deliv.append(chrf2_standard_0_100(deliv_blk, g_blk))
-        std_30s_raw.append(chrf2_standard_0_100(raw_blk, g_blk))
+        delivered_score = chrf2_standard_0_100(deliv_blk, g_blk)
+        std_30s_deliv.append(delivered_score)
+        raw_score = None
+        if block_rows:
+            active_raw_parts.append(raw_blk)
+            raw_gold_parts.append(g_blk)
+            raw_score = chrf2_standard_0_100(raw_blk, g_blk)
+            std_30s_raw.append(raw_score)
+        quality_blocks.append({
+            "start_s": b0,
+            "reference_cue_ids": [g["cue_idx"] for g in block_gold],
+            "attempted_cue_ids": [r["cue_idx"] for r in block_rows],
+            "valid_cue_ids": [r["cue_idx"] for r in block_rows if r["valid"]],
+            "diagnostic_raw_chrf2": raw_score,
+            "delivered_chrf2": delivered_score,
+        })
         legacy_30s_deliv.append(l_sc)
         bkt = "0-15m" if b0 < 900 else ("15-30m" if b0 < 1800 else "30-45m")
         legacy_15m_deliv[bkt].append(l_sc)
 
-    mean = lambda xs: round(sum(xs) / max(1, len(xs)), 4)
-    full_deliv = "".join(active_deliv_parts) if active_deliv_parts else "".join(r["delivered_zh"] for r in rows)
-    full_raw = "".join(active_raw_parts) if active_raw_parts else "".join(r["oracle_zh"] for r in rows)
-    full_gold = "".join(active_gold_parts) if active_gold_parts else "".join(g["clean_text"] for g in gold_zh)
+    def mean(xs: list[float]) -> float | None:
+        return round(sum(xs) / len(xs), 4) if xs else None
 
-    valid_hyps = "".join(r["oracle_zh"] for r in rows if r["valid"])
+    full_deliv = "".join(active_deliv_parts)
+    full_gold = "".join(active_gold_parts)
+    full_raw = "".join(active_raw_parts)
+    raw_gold = "".join(raw_gold_parts)
+
+    valid_hyps = "".join(r["oracle_zh"] for r in active_rows if r["valid"])
     valid_gold_parts: list[str] = []
-    if valid_count > 0 and rows:
-        for g in gold_zh:
+    valid_reference_ids: list[int] = []
+    valid_reference_blocks: set[int] = set()
+    if active_rows:
+        for g in active_gold:
             g_st, g_en = float(g["start_s"]), float(g["end_s"])
             best_row = None
             best_ov = 0.0
-            for r in rows:
+            for r in active_rows:
                 ov = min(float(r["end_s"]), g_en) - max(float(r["start_s"]), g_st)
                 if ov > best_ov:
                     best_ov = ov
                     best_row = r
             if best_row is None:
                 g_mid = (g_st + g_en) * 0.5
-                nearest = min(rows, key=lambda r: abs((float(r["start_s"]) + float(r["end_s"])) * 0.5 - g_mid))
+                nearest = min(active_rows, key=lambda r: abs((float(r["start_s"]) + float(r["end_s"])) * 0.5 - g_mid))
                 if abs((float(nearest["start_s"]) + float(nearest["end_s"])) * 0.5 - g_mid) <= 0.5:
                     best_row = nearest
             if best_row is not None and best_row["valid"]:
                 valid_gold_parts.append(g["clean_text"])
+                valid_reference_ids.append(g["cue_idx"])
+                valid_reference_blocks.update(sampled_block_starts([g]))
     valid_gold = "".join(valid_gold_parts)
 
     hard_rows = []
@@ -245,8 +292,11 @@ def run_mt_cues(
                     "gold_zh": gold_map[r["cue_idx"]],
                 })
 
-    availability_rate = round(valid_count / max(1, len(rows)), 4)
+    availability_rate = round(valid_count / len(rows), 4) if rows else None
     summary = {
+        "block_scorer_version": MT_BLOCK_SCORER_VERSION,
+        "scoring_scope": "full_gold" if scoring_block_starts is None else "sampled_blocks",
+        "sampled_block_starts": sorted(scoring_block_starts) if scoring_block_starts is not None else None,
         "cues": len(rows),
         "valid_count": valid_count,
         "invalid_count": len(rows) - valid_count,
@@ -260,34 +310,59 @@ def run_mt_cues(
             "attempt_p50_ms": nearest_rank_quantile(attempt_latencies, 0.50),
             "attempt_p95_ms": nearest_rank_quantile(attempt_latencies, 0.95),
             "chrf2_blocks_30s_mean": mean(std_30s_raw),
-            "chrf2_full_concat": chrf2_standard_0_100(full_raw, full_gold),
+            "chrf2_full_concat": chrf2_standard_0_100(full_raw, raw_gold) if raw_gold_parts else None,
+            "attempted_cue_denominator": len(rows),
+            "reference_block_denominator": len(std_30s_raw),
+            "reference_cue_denominator": sum(len(b["reference_cue_ids"]) for b in quality_blocks if b["attempted_cue_ids"]),
         },
         "valid_only": {
             "count": valid_count,
             "success_p50_ms": nearest_rank_quantile(valid_latencies, 0.50) if valid_latencies else None,
             "success_p95_ms": nearest_rank_quantile(valid_latencies, 0.95) if valid_latencies else None,
-            "chrf2_full_concat": chrf2_standard_0_100(valid_hyps, valid_gold) if valid_count > 0 and valid_gold else None,
+            "chrf2_full_concat": chrf2_standard_0_100(valid_hyps, valid_gold) if valid_gold else None,
+            "scored_valid_cue_count": sum(r["valid"] for r in active_rows),
+            "reference_cue_denominator": len(valid_reference_ids),
+            "reference_block_denominator": len(valid_reference_blocks),
+            "reference_cue_ids": valid_reference_ids,
         },
         "delivered": {
+            # Existing cue availability/latency refer to MT attempts; block quality below is gold-based.
             "denominator": len(rows),
+            "attempted_cue_denominator": len(rows),
+            "reference_block_denominator": len(quality_blocks),
+            "reference_cue_denominator": len(active_gold),
+            "missing_asr_blocks": sum(not b["attempted_cue_ids"] for b in quality_blocks),
             "availability_rate": availability_rate,
             "completion_p50_ms": nearest_rank_quantile(delivered_latencies, 0.50),
             "completion_p95_ms": nearest_rank_quantile(delivered_latencies, 0.95),
             "chrf2_blocks_30s_mean": mean(std_30s_deliv),
-            "chrf2_full_concat": chrf2_standard_0_100(full_deliv, full_gold),
+            "chrf2_full_concat": chrf2_standard_0_100(full_deliv, full_gold) if active_gold_parts else None,
         },
         "legacy_chrf4_fmean_0_1": {
             "blocks_30s_mean": mean(legacy_30s_deliv),
-            "full_concat": legacy_chrf4_score(full_deliv, full_gold),
+            "full_concat": legacy_chrf4_score(full_deliv, full_gold) if active_gold_parts else None,
             "by_15m": {k: mean(v) for k, v in legacy_15m_deliv.items()},
         },
         "sacrebleu_chrf2_0_100": {
             "signature": CHRF2_STANDARD_SIGNATURE,
             "blocks_30s_mean": mean(std_30s_deliv),
-            "full_concat": chrf2_standard_0_100(full_deliv, full_gold),
+            "full_concat": chrf2_standard_0_100(full_deliv, full_gold) if active_gold_parts else None,
         },
     }
-    return {"summary": summary, "rows": rows, "hard_cases": hard_rows}
+    summary["unreferenced_outputs"] = {
+        "blocks_with_attempts": len(unreferenced_blocks),
+        "raw_nonempty_blocks": sum(b["raw_nonempty_cues"] > 0 for b in unreferenced_blocks),
+        "delivered_nonempty_blocks": sum(b["delivered_nonempty_cues"] > 0 for b in unreferenced_blocks),
+        "raw_nonempty_cues": sum(b["raw_nonempty_cues"] for b in unreferenced_blocks),
+        "delivered_nonempty_cues": sum(b["delivered_nonempty_cues"] for b in unreferenced_blocks),
+    }
+    return {
+        "summary": summary,
+        "rows": rows,
+        "hard_cases": hard_rows,
+        "quality_blocks_30s": quality_blocks,
+        "unreferenced_blocks_30s": unreferenced_blocks,
+    }
 
 
 def run_mt_arm(manifest: dict[str, Any], arm_id: str, *, registry: dict[str, Any] | None = None) -> dict[str, Any]:
