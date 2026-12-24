@@ -42,8 +42,8 @@
 
 | 优先级 | 方向代号与名称 | 解决的核心痛点 | 硬件分工（M1 Pro） | 前置依赖 / 阻塞项 | 预期核心收益与止损门限 | 建议工期 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **P0** | **主栈收口、64ms 强切前瞻预计算与 160ms 右上下文去重闭环** | 慢句 67.4% 分段等待尾延迟；强切边界吞字/错词（`冷凍庫→劣等感`）及跨句首字重复；评测门禁缺口 | `NeMo ANE` + `AMX CPU` ‖ `Hy-MT3 Metal`（零新增内存） | **零外部阻塞，现即可做** | 强切段放行后等待减少 `40–80 ms`（预热命中零重算）且为因果提前放行铺路；消除边界错词且零跨句重字；250+ 测试全绿。 | **1.5–2 天** |
-| **P1** | **13 MB `WeSpeaker` CPU 声纹解耦接入 + 说话人/动态术语感知 `Hy-MT3`** | 日语省略主语与多人对话换人导致翻译主客颠倒；静态术语表污染上下文 | `WeSpeaker` 走 **CPU CoreML**（`< 5 ms`/句，零 GPU）‖ `Hy-MT3 Metal` | 仅需提取 `speaker.mlmodelc`（13 MB）+ 原生 C-ABI 桥（**现即可做**） | **主栈与未来 MOSS 同时获益**！RSS 仅增 `~15 MiB`，掉帧零影响；赋予 `Hy-MT3` 跨句稳定 `[S01]/[S02]` 线索与精准动态术语提示。 | **2–3 天** |
+| **P0（已完成 `a9deb78`）** | **主栈收口、64ms 强切前瞻预计算与 320ms 上限右上下文去重闭环** | 慢句 67.4% 分段等待尾延迟；强切边界吞字/错词（`冷凍庫→劣等感`）及跨句首字重复；评测门禁缺口 | `NeMo ANE` + `AMX CPU` ‖ `Hy-MT3 Metal`（零新增内存） | **已落地并实机验证** | EP01 `opening120` `15/15` 预计算命中（`release_to_asr_ms` 中位 `9.4 ms`）；120s Chrome `15/15` 命中（`0.11 ms`），`31/31` 唯一终态，`unit_end→final_dom` P50/P95 `682.2/1807.1 ms`；seg 24 恢复 `劣等感`、seg 25 去重首字 `感`。 | **已完成** |
+| **P1（已合入 `858140b` / `a9deb78` / `1c8e653`）** | **13 MB `WeSpeaker` CPU 声纹解耦接入 + 说话人/动态术语感知 `Hy-MT3`** | 日语省略主语与多人对话换人导致翻译主客颠倒；静态术语表污染上下文 | `WeSpeaker` 走 **CPU CoreML**（实测中位 `7.32 ms`/句，零 GPU）‖ `Hy-MT3 Metal` | **代码与门禁已闭环；默认 `pass_speaker=false`** | `check_mt_cache.py` 默认 `18/18`、`--pass-speaker` `23/23` 全 `PASS` 且零泄漏；待真实 VAD 切段多人盲评净胜后再灰度。 | **代码完成 / 待盲评** |
 | **P2** | **Apple 原生 `TranslationSession` 极速预览 + `SpeechTranscriber (ja_JP)` 流式对标** | 说话期间 `draft` 预览抢占 Metal GPU 且首有效中文出现偏慢；缺系统级日语流式 ASR 对照 | Apple 系统服务（ANE/系统池，实测 P95 `65–75 ms`，**零 MLX Metal 争用**） | `macOS 26.7.2` 已验证 `ja_JP` 与 `ja→zh-Hans` 已安装（**现即可做**） | 预览 MT 延迟从 `~190 ms` 压至 `~55 ms`，说话期 Metal GPU 占空比降 `30%–40%`；1 天摸清 Apple 原生流式日语 ASR 真实底牌。 | **1.5–2 天** |
 | **P3** | **`MOSS-Transcribe-Diarize 0.9B`（ANE 编码 + MLX 4-bit FP16 解码）可选质量档** | 动漫/综艺/多人叠声/强 BGM 场景高漏字（EP01 2,117 漏字、卡拉 OK 36.6% CER）及句内多说话人分离与热词 | Whisper 走 **CoreML ANE**（`asr_pool` 纯 NumPy），Qwen3-0.6B + Hy-MT3 走 **单线程 `mt_pool` Metal 串行** | **须先过 `G-MOSS-0` 离线三方编码器日语 CER 门禁**（`macOS 26.7.2` 现即可做） | 作为 `opt_in_quality` 档上线：目标多人叠声/EP01 漏字减半（CER `< 18%`），`unit_end→final_dom` P95 `≤ 1,500 ms`，45m 掉帧增量 `≤ 1.000 pp`。 | **门禁 1 天 + 落地 3–4 天** |
 | **P4** | **macOS 27 全 ANE `CoreAI` 解码 + 日语短窗编码器蒸馏（及同传前沿跟踪）** | 彻底消除 P3 中 Qwen3-0.6B 对 Metal GPU 的占用，根除长时高负载热降频与掉帧风险 | Whisper (CoreML) + Qwen3-0.6B (CoreAI INT8) **100% 走 ANE**，`Hy-MT3` 100% 独占 Metal | **硬阻塞于宿主升级 `macOS 27`**（日语短窗蒸馏可在 P3 按需提前执行） | ASR+Diarization 彻底零 Metal GPU，服务端总 RSS 稳态 `~3.5 GiB`。条件未就绪前不在 `engine/src/` 写入死代码。 | **升级 OS 后 4–5 天** |
@@ -294,3 +294,98 @@ flowchart TD
    - 在 `p0/` 运行 Apple `TranslationSession` 预览 + `Hy-MT3` 定稿双轨实验及 `SpeechTranscriber (ja_JP)` 64 ms 回放横评；
    - 在隔离 `.model-cache/moss-probe-venv` 运行 **`G-MOSS-0` 三方编码器（`30s enc` vs `whisper-800` vs `enc_win`）日语影视离线验真**，用真实 CER、漏字数和 M1 Pro tick 耗时决定是否推进 P3-B 生产集成及是否需要 MPS 蒸馏 `enc_win_ja.mlmodelc`。
 4. **第 4 步（P3-B，条件准入后 3–4 天）**：仅在 `G-MOSS-0` 达标后落地 `libmoss_coreml.dylib` + `moss_asr.py`（严格 `asr_pool` ‖ `mt_pool` Metal 隔离、VAD 停顿快提 + 滑窗融合状态机、网关单调水位钳位与 `asset_receipt.py` 回执），完成 45 分钟 Chrome 四臂压测与未见剧集（Holdout）终审。
+
+---
+
+## 6. 2026-12-24 进度回填、外部项目核实（`cohere-asr-mlx` / `tiny-phone-vad`）与 `C01` 实测修订
+
+### 6.1 当前主干基线（`main @ 4628d1e` + 本次 `mx.set_cache_limit`）
+
+- **P0 已完成并实机验证**（`a9deb78`）：推测能量谷 ASR（`_spec_gen` + 独立取消事件，仅 `_run_ane_asr`）、`right_context.py`（上限 `5,120` 样本 = `320 ms`，EP01 seg 24 实测用 `250 ms` 恢复 `冷凍庫→劣等感`、seg 25 去重 `感`）；120s Chrome `26/26` 可见、`31/31` 唯一终态、`15/15` 推测命中（`0.11 ms`）、`swap_growth_mib=0.0`、`pressure=1`。
+- **P1 代码与门禁已闭环**（`858140b` / `a9deb78` / `1c8e653`）：CPU-only `WeSpeaker` CoreML 桥（`speaker_coreml.mm`，`hamming + per-bin CMN` 与 Python 参考最大误差 `0.000224`）、`SpeakerIdentityTracker`（`threading.Lock` 保护 + 质心防污染）、`MtConfig` 校验与 `Hy-MT3` 独立 `SPEAKER_PROMPT_RULE` / `GLOSSARY_PROMPT_RULE`、全出口 `_clean_output(..., streaming=bool)` 及 `asset_receipt.py` 双向 dylib+模型哈希强校验。**实测限制**：`tufs-bookstore` 固定标注框（含数秒底噪停顿且 `0.00s` 无缝衔接）下 `speaker_count=3`，默认保持 `pass_speaker = false`，待真实 VAD 切段盲评确认净收益再灰度。
+- **P1.5（已完成）MLX Metal Cache 上限治理**：核查发现此前仅未启用的 `Qwen3AsrRecognizer` 设置了 `1 GiB` 缓存上限，现役 `HyMt3Translator`（继承 `Qwen3Translator`）未显式限制。现已在 `Qwen3Translator.__init__` 显式调用 `mx.set_cache_limit(512 * 1024 * 1024)`；验证 `test_speaker_tracker.py` + `test_mt_cache_contract.py` `26 passed in 1.26s`，`check_mt_cache.py --translator hy_mt3` `18/18 PASS`（`all_ids_exact=true`，`cache_bytes_after=2.66 MiB`，`peak_bytes=2.45 GiB`）。
+
+### 6.2 `cohere-asr-mlx` 与 `tiny-phone-vad` 源码核实与 5 项纠偏
+
+已将 [`ninehills/cohere-asr-mlx`](https://github.com/ninehills/cohere-asr-mlx)（`0fabd5f`）与 [`Luhsnaa/tiny-phone-vad`](https://huggingface.co/Luhsnaa/tiny-phone-vad)（`6e3d18c`）克隆至临时目录逐文件审计：
+
+- **核实一致**：
+  - `cohere-asr-mlx` 为 **MIT**（Cohere 官方权重 Apache 2.0），运行依赖仅 `mlx>=0.30.0` + `numpy>=1.26.0`；原仓基准仅覆盖 Google FLEURS `en_us` / `cmn_hans_cn`（无日语实测）；`aux_ctc`（13.45M）为 forced-alignment 头已排除；因全 Metal GPU 且无流式/词级时间戳，**不适合直接替换现役 `NeMo ANE` 主 ASR**。
+  - `tiny-phone-vad` 为 `479 KB` / 20 ms 因果帧、强依赖 `torch`、**`CC BY-NC 4.0`**，EN/HI 漏检率约为 Silero v6.3 的 **2.16×/2.19×**（`0.41 vs 0.19`、`0.35 vs 0.16`），且 `Silero v6.3 tuned` 在 EN 上 F1 反超（`.9582 vs .9558`）；**明确放弃接入**。
+- **5 项关键事实纠偏**：
+  1. **67.4%–68.4% 慢句等待不在 Silero 句末静音**：12-19 报告中最慢 5/5 条全部走 `energy_valley` 强切（等待连续说话满 `2.8s` 后回看 `650 ms` 找谷，释放水位超切点 `426–506 ms`），缩短 `vad_pause_ms` 只影响 `vad_natural` 的 P50，打不到这 `67.4%` 尾延迟。
+  2. **现役 Silero 配置与版本限制**：本机 `.model-cache/reazonspeech-assets/silero_vad.onnx` 为 `643 KB` **Silero v4**（输入 `(x, h, c)`），非 `2.2 MB` v6.3；且 `sherpa_onnx.SileroVadModelConfig` 仅暴露单阈值 `threshold`，无双阈值迟滞参数。`tiny-phone-vad` 评测对比时 Silero 也用了 `100 ms` 静默挂断，`+60 ms` 差异源于模型衰减与 `20 ms` 帧长。
+  3. **`cohere-asr-mlx` 原生不支持 FP16 开关**：`engine.py` 的 `dtype` 参数未下传，`mx.bfloat16` 硬编码在 `features.py`、`metal_kernels.py` 与 `mlx_model.py`；本次 `C01` 在临时副本中参数化 `compute_dtype`（含 `_fp16` 独立量化缓存后缀）完成了真机对照。
+  4. **`segmenter.py` 核心抗噪机制并非 `depth_db` 权重**：`depth_db` 权重最高仅 `0.35`（远小于时长分 `1.5` 与档位罚分 `0/1.5/6/15`），真正抗 `-40 dB` 底噪的是全片 `p10/p85` 自适应阈值；迁移至流式分段器必须改为**因果滑动窗口底噪估计**。
+  5. **数据分层与右上下文上限**：`C01` 首筛严格只在已看过的 3 个开发源（`tufs-bookstore` / `nagasaki` / `ep01`）执行，不动 `AXIES` / `tokyo-noise` 及已冻结留出片（`PLAN 75` / `石がある`）；`right_context.py` 上限实际为 `320 ms`（`5,120` 样本）。
+
+### 6.3 `C01` Cohere 日语开发集首筛与 M1 Pro BF16/FP16 实测
+
+固定权重版本：`CohereLabs/cohere-transcribe-2.0-nano@d99838e`、`CohereLabs/cohere-transcribe-2.0@e7a14c4`；复用 `screen.jsonl` 冻结的 81 个开发窗（`bookstore` 19、`nagasaki` 29、`ep01` 33，总参考 `737` 字）+ 完整参考句（`bookstore` 16 句、`nagasaki` 4 段）+ `ep01` 晚段 `seg24/25` 与 `27.53s` 纯 BGM（`p0/evidence/stage8-c01-20261224/c01_results.json`）。
+
+| 方案（81 个剥离左重叠的 `owned` 短窗） | `bookstore` (`/143`) | `nagasaki` (`/243`) | `ep01` (`/351`) | 合计 (`/737`) | 完整句 `ref:bs` / `ref:ng` | 延迟 P50 / P95 | RTFx | Metal Peak |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **NeMo-v2 hybrid（现役基线）** | `12 (8.39%)` | **`34 (13.99%)`** | **`89 (25.36%)`** | **`135 (18.32%)`** | — | `35–44 / 54–88 ms` | — | ANE+CPU |
+| `nano` BF16 `verbatim` | `7 (4.90%)` | `45 (18.52%)` | `117 (33.33%)` | `169 (22.93%)` | `0 (0.00%)` / `13 (5.35%)` | `46.7 / 59.0 ms` | `38.6×` | `1,286 MiB` |
+| `nano` FP16 `verbatim` | `7 (4.90%)` | `45 (18.52%)` | `120 (34.19%)` | `172 (23.34%)` | — | `42.3 / 55.7 ms` | `42.9×` | `912 MiB` |
+| `2.0 q8-q6` BF16 `verbatim` | `2 (1.40%)` | `44 (18.11%)` | `117 (33.33%)` | `163 (22.12%)` | **`0 (0.00%)` / `8 (3.29%)`** | `126.3 / 209.5 ms` | `14.0×` | `2,631 MiB` |
+| `2.0 q8-q6` BF16 `clean` | `2 (1.40%)` | `44 (18.11%)` | `117 (33.33%)` | `163 (22.12%)` | `0 (0.00%)` / `8 (3.29%)` | `128.8 / 206.1 ms` | `13.7×` | `2,581 MiB` |
+| **`2.0 q8-q6` FP16 `verbatim`** | **`2 (1.40%)`** | `44 (18.11%)` | `115 (32.76%)` | `161 (21.85%)` | — | **`92.7 / 145.3 ms`** | **`18.4×`** | `2,631 MiB` |
+| `2.0-q4` BF16 `verbatim` | `2 (1.40%)` | `46 (18.93%)` | `111 (31.62%)` | `159 (21.57%)` | `0 (0.00%)` / `10 (4.12%)` | `116.5 / 204.8 ms` | `14.7×` | **`1,676 MiB`** |
+
+**关键事实与 Go / No-Go 结论**：
+- **核心发现 1（短窗 vs 整句分化极大）**：直接喂剥离左重叠的 `owned` 短窗时，`2.0` 会在切口插入 `うん。`/`はい。` 并丢失上下文，总 CER（`21.6%–22.1%`）劣于 NeMo（`18.32%`）；**但一旦给完整语义句（5–25s）**，`2.0 q8-q6` 在 `tufs-bookstore` 拿到 **`0/143 (0.00%)`**（修正全部 `ほぼ注文→本を注文`、`日本群島地点→日本文法辞典`、`日本文房辞典→日本文法辞典`），在 `nagasaki` 拿到 **`8/243 (3.29%)`**（修正 `見霊→御霊`、`歯→葉`、`伺って→伺っています`，仅仍误听 `熱線→熱戦`），`ep01` 晚段 `seg24_25_full` 精确输出 `このままだと劣等感で押しつぶされそうだから、駄目な人の話聞いて元気。`，`27.53s` 纯 BGM **0 幻觉**。
+- **核心发现 2（M1 Pro 上 FP16 显著胜出 BF16）**：在 `FEAT_BF16=0` 的 M1 Pro 上，FP16 **零 NaN/溢出**，`2.0 q8-q6` 中位耗时从 **`126.3 ms → 92.7 ms`（-26.6%）**、P95 从 **`209.5 → 145.3 ms`（-30.6%）**、`RTFx` 提升 **`1.32×`（13.95× → 18.40×）**，`nano` 峰值显存再降 `29.1%`。
+- **核心发现 3（`verbatim` vs `clean` 无差异）**：在本开发集日语上两者 `163/737`、`ref:bs 0/143`、`ref:ng 8/243` 完全相同。
+- **C01 决策（有条件 GO，限定定位）**：**严禁用 Cohere 替代现役 `NeMo ANE` 实时主 ASR 或喂 `owned` 短窗**；但 `2.0-q4` / `2.0 q8-q6 (FP16)` 值得作为 **“整句/长上下文（5–25s）异步二段纠错或离线/可选高质量档”** 进入下一步 **跨作品长窗对比验证**（须先在 `AXIES` / `tokyo-noise` 同口径测试整句窗口与 `mt_pool` 空闲槽位调度开销，再决定是否进生产引擎）。
+
+### 6.4 分段放行延迟双轨离线消融实测（`p0/evidence/stage8-seg-ablation-20261224/seg_ablation_results.json`）
+
+在 3 个开发源（`bookstore` `/143`、`nagasaki` `/243`、`ep01` `/351`，合计 `737` 字 + `ep01` 纯 BGM `55.055–82.583s`）上，使用真实 `sherpa_onnx` Silero VAD + `NeMoAneBridge`（`hybrid`）+ `SileroSpeechGate` 跑 8 臂对比（同口径相对 `B0` 比较）：
+
+| 实验臂 | 参数 | `total` (`/737`) | `bs` / `ng` / `ep` | 总段数 | `ep01` 放行滞后 P50 / P95 | `ev95` / `nat50` | P0 推测命中 | BGM 非空 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `B0_baseline` | `pause=180, post=100` | `157 (21.30%)` | `12 / 57 / 88` | `81` | `80.0 / 550.0 ms` | `570.0 / 80.0 ms` | `30/32` | `0` |
+| **`B1_pause150`** | `pause=150, post=100` | **`156 (21.17%)`** | `11 / 57 / 88` | `83` | **`50.0 / 550.0 ms`** | `570.0 / 50.0 ms` | **`30/32`** | **`0`** |
+| **`B2_pause130`** | `pause=130, post=100` | **`155 (21.03%)`** | `14 / 57 / 84` | `83` | **`30.0 / 550.0 ms`** | `570.0 / 30.0 ms` | **`30/32`** | **`0`** |
+| `B3_pause150_post60` | `pause=150, post=60` | `153 (20.76%)` | `9 / 57 / 87` | `83` | `90.0 / 550.0 ms` | `570.0 / 90.0 ms` | `30/32` | `0` |
+| `A1_early2.0_d100_db10` | 滑动底噪 `>=2.0s, 100ms, 10dB` | `168 (22.80%)` | `15 / 70 / 83` | `94` | `80.0 / 550.0 ms` | `570.0 / 80.0 ms` | `0/0` | `0` |
+| `A2_early1.8_d80_db10` | 滑动底噪 `>=1.8s, 80ms, 10dB` | `183 (24.83%)` | `21 / 72 / 90` | `99` | `60.0 / 570.0 ms` | `570.0 / 80.0 ms` | `0/0` | `0` |
+| `A3_early1.8_d100_db12` | 滑动底噪 `>=1.8s, 100ms, 12dB` | `167 (22.66%)` | `15 / 68 / 84` | `94` | `80.0 / 550.0 ms` | `570.0 / 80.0 ms` | `0/0` | `0` |
+| `AB_early2.0_p150` | `A1 + pause=150` | `166 (22.52%)` | `13 / 70 / 83` | `94` | `50.0 / 550.0 ms` | `570.0 / 50.0 ms` | `0/0` | `0` |
+
+> 注：`B0` 中 `nagasaki` 为 `57/243`（与历史 `screen.jsonl` 的 `34/243` 差异源于本脚本直接调 `NeMoAneBridge.transcribe` 而未复用 `run_b4b_asr_diag` 逐窗 `end_before` / 标点口径，但 `B0..B3` 放行切点与 `81` 段完全对齐，同口径消融结论有效）。
+
+**消融结论**：
+- **Track A（因果滑动底噪 `early_valley` 提前强切）：NO-GO，全部拒绝**。4 组阈值均把总段数切碎至 `94–99` 段、编辑错误暴增 `+9..+26`（`nagasaki` `57→68–72`）、破坏 P0 `peek_prospective_valley_cut`，且 `ep01` P95 仍卡在 `550–570 ms`（连续快语速段仍触发 `2.8s` 强切）。
+- **Track B（`vad_pause_ms` 适度下调）：GO（候选灰度）**。`180 → 150 ms`（`B1`）直接削减 `vad_natural` 放行中位延迟 **`30 ms`**，`130 ms`（`B2`）削减 **`50 ms`**（仅 `bookstore` 多 2 错，`ep01` 少 4 错），两者均保持 P0 推测 `30/32` 命中、BGM 零幻觉且 `total` 微优（`157→156/155`）。建议下一步在 `profiles.toml` 以 `vad_pause_ms = 150`（或 `130`）做跨作品（`AXIES`/`tokyo-noise`）与 120s Chrome 验证；`vad_postroll_ms` 维持 `100 ms`（缩到 `60 ms` 仅前移 `end_sample` 而未缩短真实等待时间）。
+
+### 6.5 `C02` Cohere 2.0 FP16 跨作品整句/长窗验证实测（`p0/evidence/stage8-c02-20261224/c02_results.json`）
+
+严格隔离**跨作品集**（`axies-story15` 477 字、`tips-souon` 91 字，合计 `568` 字）与**开发集**（`tufs-04` 187 字、`tufs-38` 124 字、`ep01 opening120` 351 字，合计 `662` 字）；**未触碰冻结留出片** `PLAN 75` / `石がある`。对比 `2.0-q4 (FP16)` 与 `2.0 q8-q6 (FP16)`（`verbatim`）在**参考整句 (`ref_units`)** 与 **无参考 14–20s 因果长窗 (`long_chunks`)** 下相对现役 `NeMo-v2 hybrid` 的表现：
+
+| 集合 / 作品 | 参考字数 | `NeMo-v2 hybrid` | `2.0-q4 (FP16)` `ref_u` / `long` | `2.0 q8-q6 (FP16)` `ref_u` / `long` | `long` 分段 P50 / P95 (`q4` / `q8-q6`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **`axies-story15`（跨作品）** | `477` | `114 (23.90%)` | `61 (12.79%)` / **`59 (12.37%)`** | `62 (13.00%)` / `61 (12.79%)` | `307.5/409.5` / `336.0/431.3 ms` |
+| **`tips-souon`（跨作品）** | `91` | `11 (12.09%)` | `4 (4.40%)` / **`4 (4.40%)`** | `4 (4.40%)` / **`4 (4.40%)`** | `435.2/435.2` / `486.2/486.2 ms` |
+| **跨作品合计** | **`568`** | **`125 (22.01%)`** | `65 (11.44%)` / **`63 (11.09%)`** | `66 (11.62%)` / `65 (11.44%)` | **`-10.92 pp`（错字减半）** |
+| `tufs-04`（开发） | `187` | `22 (11.76%)` | `14 (7.49%)` / `13 (6.95%)` | `14 (7.49%)` / **`12 (6.42%)`** | `301.5/315.6` / `296.0/312.9 ms` |
+| `tufs-38`（开发） | `124` | `11 (8.87%)` | `5 (4.03%)` / **`4 (3.23%)`** | `6 (4.84%)` / `6 (4.84%)` | `260.1/303.3` / `289.1/332.7 ms` |
+| `ep01 opening120`（开发） | `351` | `89 (25.36%)` | `91 (25.93%)` / `74 (21.08%)` | `90 (25.64%)` / **`64 (18.23%)`** | `278.5/408.3` / `279.3/459.5 ms` |
+| **开发集合计** | **`662`** | **`122 (18.43%)`** | `110 (16.62%)` / `91 (13.75%)` | `110 (16.62%)` / **`82 (12.39%)`** | **`-6.04 pp`** |
+
+- **专名与 BGM 核查**：`axies-story15` 两模型均准确识别 `葵`、`挿絵屋さん`（原字幕为假名 `さしえやさん`）、`利用規約`、`軽音部`、`クリエイティブ・コモンズ`（`香澄` 记为平假名 `かすみ`）；`ep01` 纯 BGM 长窗（`58.54–73.76s`，`15.22s`）两模型输出均为空字符串 **`""`（0 幻觉）**。
+- **M1 Pro 资源与吞吐**：
+  - `2.0-q4 (FP16)`：`long_chunk_rtfx = 41.39×`，`metal_active = 1,224 MiB`，**`metal_peak = 1,643 MiB`**，进程峰值 RSS `3,710 MiB`（与两模型顺序同进程累加有关）；
+  - `2.0 q8-q6 (FP16)`：`long_chunk_rtfx = 39.08×`，`metal_active = 2,129 MiB`，`metal_peak = 2,548 MiB`。
+- **`C02` 明确决策（强 GO：异步长窗二段精校 / 可选高质量档）**：
+  - 在完全未见跨作品集（`568` 字）上，**无参考 14–20s 长窗 `2.0-q4 (FP16)` 将 CER 从 `22.01%` 砍半至 `11.09%`（`125→63`，`-10.92 pp`）**，甚至小幅优于 `q8-q6`（`11.44%`）且峰值显存少 `905 MiB`；在强 BGM 日剧 `EP01` 上，`2.0 q8-q6 (FP16)` 进一步降至 **`18.23%`**（逼近此前 P3 MOSS 设定的 `< 18%` 目标）。
+  - 结合 `M1 Pro` 硬件约束，**最佳双层架构**为：**`NeMo-v2 ANE` 实时低延迟首稿（`83.7 ms`，保住 `+0.086 pp` 掉帧）+ 可选 `Cohere 2.0-q4 (FP16)` 8–16s 因果长窗异步精校（走 `mt_pool` 空闲槽位，单次 `~280–410 ms`，仅针对高错误/长句窗口回写或独立质量档，绝不塞进热路径抢占每句实时译文）**。
+
+### 6.6 修订后的近期行动优先级
+
+1. **【立即可做，0.5 天】`vad_pause_ms = 150` 跨作品与 120s Chrome 验证**：基于 Track B 结论（放弃 Track A `early_valley`），在 `AXIES`、`tokyo-noise` 及 EP01 120s Chrome 上对照 `180 vs 150 vs 130 ms`，确认无切碎退化后调整默认配置。
+2. **【最高质量 ROI，1–2 天】`Cohere 2.0-q4 (FP16)` 异步长窗精校原型（`C03`）**：
+   - 将 `cohere-asr-mlx` 的 `compute_dtype=mx.float16` 支持（仅 `mlx+numpy`，零 PyTorch）与 `asset_receipt.py` 资产校验收编至 `engine/` 或独立可选插件；
+   - **严格遵守 `AGENTS.md` 红线 1/2**：`Cohere` 解码仅在 `mt_pool` 空闲槽位串行运行（绝不与 `Hy-MT3` 并发触发 Metal），并在 `cancel_event` / 拖动时立即中止；若仅做**句级回写或高质量离线字幕档**，须先在 `PLAN 75` / `石がある` 前做 `EP01 + AXIES` 的 45m Chrome 掉帧与 RSS 实测（预计总驻留 `~2.45 + 1.64 ≈ 4.1 GiB`，紧贴 `4.3 GiB` 门限，故须开启 `mx.set_cache_limit(512 MiB)` 并严控并发）。
+3. **【按需推进】P1 `pass_speaker` 真实 VAD 切段盲评** → 达标后再灰度；**P2 Apple 原生 `TranslationSession` 极速预览探针**；**P3 `MOSS`（`G-MOSS-0`）** 仅在强多人叠声分离成为硬需求时启动（因非叠声日剧质量已被 `Cohere 2.0 FP16` 大幅覆盖）；**明确放弃 `tiny-phone-vad` 与 `early_valley` 提前强切**。

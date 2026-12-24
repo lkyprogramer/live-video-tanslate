@@ -1607,12 +1607,15 @@ class Qwen3Translator:
         "专有名词音译为中文汉字，外来词译为中文或英文；若原文为残缺句尾也请意译为自然中文短语）：\n"
     )
 
+    CACHE_LIMIT_BYTES = 512 * 1024 * 1024
+
     def __init__(self, snapshot, *, context_turns: int = 2, pass_speaker: bool = False, has_glossary: bool = False):
         import mlx.core as mx
         from mlx_lm import generate, load
         from mlx_lm.models.cache import make_prompt_cache, trim_prompt_cache
         from mlx_lm.sample_utils import make_logits_processors, make_sampler
 
+        mx.set_cache_limit(self.CACHE_LIMIT_BYTES)
         self._mx = mx
         self._generate = generate
         self._generate_step = __import__("mlx_lm.generate", fromlist=["generate_step"]).generate_step

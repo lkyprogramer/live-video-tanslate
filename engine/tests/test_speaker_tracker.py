@@ -250,11 +250,13 @@ def test_qwen3_system_prompt_rules_without_class_mutation(monkeypatch, pass_spea
         def encode(self, s, add_special_tokens=False):
             return [1, 2]
 
+    cache_limits: list[int] = []
     fake_mlx = types.ModuleType("mlx")
     fake_core = types.ModuleType("mlx.core")
     fake_core.int32 = np.int32
     fake_core.array = lambda v, dtype=None: np.asarray(v, dtype=dtype or np.int32)
     fake_core.synchronize = lambda: None
+    fake_core.set_cache_limit = cache_limits.append
     fake_mlx.core = fake_core
 
     fake_mlx_lm = types.ModuleType("mlx_lm")
@@ -279,6 +281,7 @@ def test_qwen3_system_prompt_rules_without_class_mutation(monkeypatch, pass_spea
     monkeypatch.setitem(sys.modules, "mlx_lm.sample_utils", fake_sample)
 
     tr = lp.Qwen3Translator("dummy", pass_speaker=pass_speaker, has_glossary=has_glossary)
+    assert cache_limits == [lp.Qwen3Translator.CACHE_LIMIT_BYTES]
     assert lp.Qwen3Translator.SYSTEM_PROMPT == orig_cls_prompt
     assert (lp.Qwen3Translator.SPEAKER_PROMPT_RULE in tr.SYSTEM_PROMPT) is expect_spk
     assert (lp.Qwen3Translator.GLOSSARY_PROMPT_RULE in tr.SYSTEM_PROMPT) is expect_glo
