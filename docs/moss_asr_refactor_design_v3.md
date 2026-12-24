@@ -389,3 +389,32 @@ flowchart TD
    - 将 `cohere-asr-mlx` 的 `compute_dtype=mx.float16` 支持（仅 `mlx+numpy`，零 PyTorch）与 `asset_receipt.py` 资产校验收编至 `engine/` 或独立可选插件；
    - **严格遵守 `AGENTS.md` 红线 1/2**：`Cohere` 解码仅在 `mt_pool` 空闲槽位串行运行（绝不与 `Hy-MT3` 并发触发 Metal），并在 `cancel_event` / 拖动时立即中止；若仅做**句级回写或高质量离线字幕档**，须先在 `PLAN 75` / `石がある` 前做 `EP01 + AXIES` 的 45m Chrome 掉帧与 RSS 实测（预计总驻留 `~2.45 + 1.64 ≈ 4.1 GiB`，紧贴 `4.3 GiB` 门限，故须开启 `mx.set_cache_limit(512 MiB)` 并严控并发）。
 3. **【按需推进】P1 `pass_speaker` 真实 VAD 切段盲评** → 达标后再灰度；**P2 Apple 原生 `TranslationSession` 极速预览探针**；**P3 `MOSS`（`G-MOSS-0`）** 仅在强多人叠声分离成为硬需求时启动（因非叠声日剧质量已被 `Cohere 2.0 FP16` 大幅覆盖）；**明确放弃 `tiny-phone-vad` 与 `early_valley` 提前强切**。
+
+### 6.7 `vad_pause_ms = 150` 跨作品扫描与 EP01 120s Chrome 配对实播（2026-12-24）
+
+- **跨作品离线扫描**（[cross_work_vad_sweep.json](file:///Users/luo/Documents/github/jp-live-video-tanslate/p0/evidence/stage8-vad150-20261224/cross_work_vad_sweep.json)，使用仓内 `axies-story15` 与 `tips-souon` 及开发集 `tufs-04`、`tufs-38`，固定 `max_segment_s=2.8`、`overlap_ms=450`、`vad_preroll_ms=200`、`vad_postroll_ms=100`、`pad_ms=500`；仓内无独立 `tokyo-noise` 文件）：
+  - `180 ms`：跨作品 `155/568 (27.29%)`、`cuts=55`、`vad_natural P50=80.0 ms`、`spec=28/28`；开发集 `51/311 (16.40%)`、`cuts=43`。
+  - **`150 ms`**：跨作品 **`156/568 (27.46%)`（`+1` 字）**、`cuts=55`（零额外切碎）、`vad_natural P50=50.0 ms`（`-30 ms`）、`spec=28/28`；开发集 `50/311 (16.08%)`、`cuts=44`。
+  - `130 ms`：跨作品 `155/568 (27.29%)`、`cuts=55`、`vad_natural P50=30.0 ms`（`-50 ms`）、`spec=28/28`；开发集 `44/311 (14.15%)`、`cuts=44`。
+- **EP01 120s 配对真实 Chrome 实播**（[pair_compare.json](file:///Users/luo/Documents/github/jp-live-video-tanslate/p0/evidence/stage8-vad150-20261224/chrome/pair_compare.json)，均 `model_asset_receipt_status=VERIFIED`、`max_memory_pressure=1`、`swap_growth_mib=0`、零协议/终态/BGM 幻觉、`pcm_max_residual_ms < 1e-13`）：
+
+| 臂 | `vad_pause_ms` | `visible/26` | 固定分母 `end→DOM` P50 / P95 | `success_only` P95 | `ws / dom` | 掉帧 | `srv_peak_rss` | ANE |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `vad180_120s` | `180` | `24/26` | `737.8 / None ms` | `1,875.5 ms` | `31 / 31` | `227/3,599 (6.307%)` | `968 MiB` | `36/36` |
+| **`vad150_120s`** | **`150`** | **`25/26`** | **`594.3 / 1,763.9 ms`** | **`1,750.8 ms`** | `30 / 30` | **`201/3,599 (5.585%)`** | `1,669.6 MiB` | `34/34` |
+
+- **结论**：通过准入门禁（跨作品编辑距 `<= +1`、零切碎、Chrome `VERIFIED` 且延迟与覆盖均不退化），已将 `engine/config/profiles.toml` 与 `engine/config/profiles.example.toml` 中的 `m1-pro-nemo` / `m1-pro-nemo-hymt3` 默认 `vad_pause_ms` 切换为 **`150`**（`vad_postroll_ms` 维持 `100`）。说明：单轮 120s 采集存在轻微自然波动，且 `vad150_120s` 瞬时驻留 RSS 高于 `vad180_120s`（仍远低于 45m 稳态基线 `2,445 MiB`），建议后续在 45m 长跑中复核。
+
+### 6.8 `C03` `Cohere 2.0-q4 (FP16)` 异步长窗精校原型与三模型共存 smoke（2026-12-24）
+
+- **资产与模块（默认关闭 `refiner = None`）**：
+  - [setup_cohere_asr.sh](file:///Users/luo/Documents/github/jp-live-video-tanslate/scripts/setup_cohere_asr.sh)：将固定 revision `e7a14c47621a0b2f905fe22e42f601ac0e218201` 4 文件及预量化 `q4_fp16_v1.safetensors` 以 APFS clone/原子写入至 `.model-cache/cohere-asr/`。
+  - `engine/src/subtitle_service/cohere_asr/`：基于 MIT 许可 `ninehills/cohere-asr-mlx@0fabd5f` 裁剪收编，仅依赖 `mlx + numpy`；移除隐式 `Path.home()` 缓存路径，改为显式 `quant_cache_dir`；强制 `cache_limit_mb <= 512`；`greedy_decode` 新增逐 token `cancel_event`（取消返回 `None`，严格区分于空 EOS）；零网络调用。
+  - [config.py](file:///Users/luo/Documents/github/jp-live-video-tanslate/engine/src/subtitle_service/config.py) / [local_pipeline.py](file:///Users/luo/Documents/github/jp-live-video-tanslate/engine/src/subtitle_service/local_pipeline.py)：新增 `RefinerConfig`（默认 `enabled=false`）；`LocalBackend` 将精校器严格绑定到 `mt_pool` 单线程初始化与释放；`LocalSession` 按 `Final MT > Draft MT > Idle Refiner` 严格抢占调度，每次任务持有独立 `threading.Event` 与单调递增 `_refiner_gen`，在 `accept_pcm()`（ANE 并行与单 GPU 串行模式均生效）收到新 ASR 段或草稿时即刻抢占，未捕获异常隔离记录为 `refiner_end(status="error")` 不影响主 MT 调度器，结果仅写入 `refiner_start`/`refiner_end`/`refiner_cancelled` trace，**不改动现有 WS `seq`/终态不变量及 `Hy-MT3` KV cache**。
+  - [asset_receipt.py](file:///Users/luo/Documents/github/jp-live-video-tanslate/p0/stage8_eval/asset_receipt.py)：镜像 `roles.speaker` 实现 `roles.asr_refiner` 双向一致性校验（要求 `quant_mode`/`compute_dtype` 合法无孤儿字段，且磁盘量化缓存存在时须与 manifest `quant_sha256` 双向一致；模型权重/分词器/量化缓存篡改均 `BLOCKED`）。
+- **M1 Pro 三模型同进程共存 smoke**（[smoke_summary.json](file:///Users/luo/Documents/github/jp-live-video-tanslate/p0/evidence/stage8-c03-20261224/smoke_summary.json)，`NeMo-v2 ANE` + `Hy-MT3-1.8B` + `Cohere 2.0-q4 FP16`，流式 `axies-story15` + `ep01` 纯 BGM `55.055–82.583s`，4× 节奏模拟空闲与抢占）：
+  - **`warmup_s`**：`7.041 s`（复用预量化缓存）；
+  - **协议与幻觉**：`asr_count=43`、`ws_finals=41`、`ws_discards=0`、`duplicate_terminals=0`、`bgm_asr_nonempty=0`、`bgm_refiner_nonempty=0`；
+  - **抢占与精校**：`refiner_cancelled_count=6`、`refiner_end_count=1`（`win#10`，`8.96 s`，`279.69 ms`；`nemo`: `…え?えそうなっちゃうの?…` → `cohere`: `…え、そうなっちゃうの?…`）；
+  - **内存水位**：`metal_active=1,831.25 MiB`、`metal_cache=0.0 MiB`（`close()` 后）、`metal_peak=3,368.48 MiB`、**`process_max_rss=2,187.92 MiB`**（远低于 `4.3 GiB` 门限）。
+- **当前限制（未验证项）**：尚未在 `refiner.enabled=true` 下执行完整 45 分钟 Chrome 长跑压测；尚未引入 WS 二次修订字幕协议或基于精校结果的 `Hy-MT3` 重译回写（本阶段仅打通安全共存、抢占与观测闭环）；`pass_speaker` 盲评与 `MOSS`（`G-MOSS-0`）仍按原优先级后置。
