@@ -3174,7 +3174,7 @@ def test_smart_segmenter_vad_preroll_postroll_and_profiles_overlap(tmp_path):
         assert asr_cfg.overlap_ms == 450
         assert asr_cfg.vad_preroll_ms == 200
         assert asr_cfg.vad_postroll_ms == 100
-        assert asr_cfg.vad_pause_ms == 180
+        assert asr_cfg.vad_pause_ms == 150
         assert asr_cfg.pad_ms == 500
 
     class WindowedVad:
